@@ -14,6 +14,9 @@
 //! 111000 MUBUF   111010 MTBUF  111100 MIMG  111101 SMEM  111110 EXP
 //! ```
 
+pub(crate) mod dual;
+#[cfg(test)]
+pub(crate) mod dual_check;
 mod fields;
 pub(crate) mod opcodes;
 mod sp3;
@@ -60,7 +63,19 @@ pub struct Instruction {
     /// The translator asks about every instruction eight times; the table is
     /// a binary search.
     name: Option<&'static str>,
+    /// Mac (`dual`): added to every VGPR this instruction names (or, with
+    /// [`Instruction::bank_dst_only`], to its destination's), as the marker
+    /// before it asks ([`BANK_MARKER`]): a VGPR past the 256 the encoding
+    /// holds.
+    pub bank: u16,
+    pub bank_dst_only: bool,
 }
+
+/// Mac (`dual`): `s_nop` with this flag in its immediate (bits 14-15: 2
+/// every VGPR, 1 the destination's) and a bank in its low byte: the next
+/// instruction's VGPRs are that many registers on. An `s_nop` of 16 or more
+/// wait states is never written by a compiler (the field holds 0-15).
+pub const BANK_MARKER: u16 = 0xC000;
 
 impl Instruction {
     /// AMD's name for the opcode, if it is in our table.
@@ -95,7 +110,16 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
             }
         }
     }
-    let list: Vec<Instruction> = found.into_values().collect();
+    let mut list: Vec<Instruction> = found.into_values().collect();
+    for i in 1..list.len() {
+        let m = &list[i - 1];
+        if m.encoding == Encoding::Sopp && m.opcode == 0 && m.words[0] as u16 & BANK_MARKER != 0 {
+            let imm = m.words[0] as u16;
+            let (bank, dst_only) = (imm & 0x1FF, imm & BANK_MARKER == 0x4000);
+            list[i].bank = bank;
+            list[i].bank_dst_only = dst_only;
+        }
+    }
     if let Some(w) = list
         .windows(2)
         .find(|w| w[0].offset + 4 * w[0].words.len() > w[1].offset)
@@ -200,7 +224,7 @@ fn far_jump<'a>(
     Ok(None)
 }
 
-fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
+pub(crate) fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
     let word = |i: usize| {
         code.get(offset + 4 * i..offset + 4 * i + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
@@ -293,6 +317,8 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         opcode,
         words: (0..len).map(word).collect::<Result<_, _>>()?,
         name: name(encoding, opcode),
+        bank: 0,
+        bank_dst_only: false,
     })
 }
 

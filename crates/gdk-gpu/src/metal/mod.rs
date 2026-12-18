@@ -7,11 +7,18 @@
 //! zero-copy via `MTLResidencySet` / shared `MTLHeap`s, and command lists
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
+pub(crate) mod bcpack;
 mod bridge;
 pub(crate) mod format;
+pub(crate) mod lifetime;
+pub(crate) mod mac_input;
 pub(crate) mod memory;
 pub(crate) mod pages;
+mod pipeline_stats;
 pub(crate) mod queue;
+pub(crate) mod ram;
+pub(crate) mod rt;
+pub(crate) mod rt_builder;
 pub(crate) mod stream;
 pub(crate) mod texture;
 #[cfg(test)]
@@ -21,7 +28,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-#[cfg(all(test, macbox_dxc_metal))]
 use bridge::ArchiveStatsArgs;
 #[cfg(test)]
 use bridge::RegionArgs;
@@ -52,8 +58,9 @@ pub(crate) struct Metal {
 
 /// The Metal backend, made on first use; `None` when the bridge or the
 /// device is missing (said once, with why).
+static METAL: OnceLock<Option<Metal>> = OnceLock::new();
+
 pub(crate) fn metal() -> Option<&'static Metal> {
-    static METAL: OnceLock<Option<Metal>> = OnceLock::new();
     METAL
         .get_or_init(|| match make() {
             Ok(metal) => Some(metal),
@@ -63,6 +70,11 @@ pub(crate) fn metal() -> Option<&'static Metal> {
             }
         })
         .as_ref()
+}
+
+/// The Metal backend if something already made it (never makes it).
+pub(crate) fn metal_if_made() -> Option<&'static Metal> {
+    METAL.get().and_then(Option::as_ref)
 }
 
 /// Words the library writes: the last serial the GPU finished, and how many
@@ -101,6 +113,8 @@ fn make() -> Result<Metal, String> {
         working_set: 0,
         unified: 0,
         max_samplers: 0,
+        gpu_cores: 0,
+        family: 0,
         cache,
         name: [0; 64],
         err: [0; 128],
@@ -111,6 +125,7 @@ fn make() -> Result<Metal, String> {
         return Err(bridge::text(&init.err));
     }
     WORKING_SET.store(init.working_set, Ordering::Relaxed);
+    crate::machine::note_device(bridge::text(&init.name), init.gpu_cores, init.family, init.working_set);
     crate::nmt_tex::init();
     // The cost of one call into the library, for the rule of one call per
     // submission, present or batch and never one per draw.
@@ -220,6 +235,12 @@ impl Metal {
         self.new_buffer_with_flags(len, 1)
     }
 
+    /// mac: like [`Self::new_buffer`], filling a placement heap so that
+    /// textures can be placed over its memory (`MACBOX_TARGETS_IN_TITLE`).
+    pub(crate) fn new_placement_buffer(&self, len: usize) -> Option<SharedBuffer> {
+        self.new_buffer_with_flags(len, 2)
+    }
+
     fn new_buffer_with_flags(&self, len: usize, flags: u64) -> Option<SharedBuffer> {
         let mut a = NewBufferArgs { len: len as u64, flags, ..Default::default() };
         // SAFETY: the entry's struct.
@@ -239,10 +260,18 @@ impl Metal {
     }
 
     /// A compute pipeline from a DXIL container that carries its root
-    /// signature.
+    /// signature (the tests' form; titles' pipelines go through
+    /// [`Metal::compute_pipeline_checked`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+        self.compute_pipeline_checked(dxil, false)
+    }
+
+    /// [`Metal::compute_pipeline`]; `bounds` keeps the converter's bounds
+    /// checks at any `MACBOX_METAL_FAST_IR` level (`MACBOX_METAL_BOUNDS_SHADERS`).
+    pub(crate) fn compute_pipeline_checked(&self, dxil: &[u8], bounds: bool) -> Result<ComputePipeline, String> {
         let mut a = PipelineArgs {
-            kind: 0,
+            kind: u64::from(bounds) << 32,
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,
@@ -258,7 +287,33 @@ impl Metal {
             return Err(bridge::text(&a.err));
         }
         tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, "metal: compute pipeline");
+        pipeline_stats::note(self, a.convert_us, a.build_us);
         Ok(ComputePipeline { handle: a.handle, threads: a.threads })
+    }
+
+    /// Converts a vertex, pixel or mesh program (a DXIL container that
+    /// carries its root signature) to Metal IR, into the bridge's IR cache,
+    /// without making a pipeline: the whole-package pass
+    /// (`crate::pipeline::package`). The microseconds the conversion took
+    /// (a cache hit is quick); why not, from a bridge without the entry too.
+    pub(crate) fn convert_only(&self, dxil: &[u8]) -> Result<u64, String> {
+        let mut a = PipelineArgs {
+            kind: 2,
+            dxil: dxil.as_ptr() as u64,
+            len: dxil.len() as u64,
+            ok: 0,
+            handle: 0,
+            threads: [0; 3],
+            convert_us: 0,
+            build_us: 0,
+            err: [0; 256],
+        };
+        // SAFETY: the entry's struct; `dxil` outlives the call.
+        unsafe { self.bridge.call(Call::Pipeline, &mut a) };
+        if a.ok == 0 {
+            return Err(bridge::text(&a.err));
+        }
+        Ok(a.convert_us)
     }
 
     /// A render pipeline from a vertex (or, with `mesh`, a mesh) program and
@@ -311,6 +366,7 @@ impl Metal {
             return Err(bridge::text(&a.err));
         }
         tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, mesh, "metal: render pipeline");
+        pipeline_stats::note(self, a.convert_us, a.build_us);
         Ok(RenderPipeline { handle: a.handle, threads: a.threads })
     }
 
@@ -363,10 +419,24 @@ impl Metal {
     }
 
     /// A texture, resident until released.
-    pub(crate) fn texture(&self, mut desc: TextureArgs) -> Option<Object> {
+    pub(crate) fn texture(&self, desc: TextureArgs) -> Option<Object> {
+        self.texture_made(desc).map(|(o, _)| o)
+    }
+
+    /// Like [`Metal::texture`], and whether the bridge made it sparse
+    /// (asked for with `desc.sparse`).
+    pub(crate) fn texture_made(&self, mut desc: TextureArgs) -> Option<(Object, bool)> {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Texture, &mut desc) };
-        (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
+        (desc.ok != 0).then_some((Object { handle: desc.handle, resource_id: desc.resource_id }, desc.sparse != 0))
+    }
+
+    /// The sparse textures' counters.
+    pub(crate) fn sparse_stats(&self) -> bridge::SparseStatsArgs {
+        let mut a = bridge::SparseStatsArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::SparseStats, &mut a) };
+        a
     }
 
     /// A view of a texture (another format, type, levels, slices or
@@ -394,9 +464,24 @@ impl Metal {
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
     }
 
+    /// The host clock stream timestamps are on (ns, `Call::Clock`).
+    pub(crate) fn host_ns(&self) -> u64 {
+        let mut a = bridge::ClockArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Clock, &mut a) };
+        a.host_ns
+    }
+
+    /// What the library's allocations come to (`ram`'s `memory:` line).
+    pub(crate) fn memory_stats(&self) -> bridge::MemoryStatsArgs {
+        let mut a = bridge::MemoryStatsArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::MemoryStats, &mut a) };
+        a
+    }
+
     /// The pipeline archive's counters; with `flush`, after queued
     /// registrations are in and the shard is written.
-    #[cfg(all(test, macbox_dxc_metal))]
     pub(crate) fn archive_stats(&self, flush: bool) -> ArchiveStatsArgs {
         let mut a = ArchiveStatsArgs { flush: u64::from(flush), ..Default::default() };
         // SAFETY: the entry's struct.
@@ -502,9 +587,35 @@ impl Metal {
         }
     }
 
+    /// Asks for `MACBOX_THREAD_QOS`'s class for the calling thread, once
+    /// per thread ([`thread_qos_class`]).
+    pub(crate) fn request_thread_qos(&self, role: &'static str) {
+        thread_local! {
+            static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if ASKED.with(|a| a.replace(true)) {
+            return;
+        }
+        let Some(cls) = thread_qos_class() else { return };
+        let mut a = bridge::ThreadQosArgs { cls, ..Default::default() };
+        // SAFETY: the entry's struct; it acts on the calling thread only.
+        unsafe { self.bridge.call(Call::ThreadQos, &mut a) };
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+            let how = match a.how {
+                1 => "class set",
+                2 => "class refused, Mach latency/throughput tiers set instead",
+                _ => "nothing set",
+            };
+            tracing::info!(role, cls = format_args!("{cls:#x}"), error = a.error, after = format_args!("{:#x}", a.after), "MACBOX_THREAD_QOS: {how}");
+        }
+    }
+
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in MacBox's window.
     pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool) {
+        // The title's thread that presents is its render thread.
+        self.request_thread_qos("present");
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
@@ -552,10 +663,12 @@ impl Metal {
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
             let (bytes, wraps, ..) = memory::counts();
+            ram::report(self);
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             crate::nmt_pages::log(frames);
             crate::hot_pages::log(frames);
+            pipeline_stats::tick(self);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -636,5 +749,46 @@ impl Metal {
                 Some([rect.left, rect.top, rect.right, rect.bottom]);
         }
         true
+    }
+}
+
+/// `qos_class_t` values (`sys/qos.h`).
+const QOS_USER_INTERACTIVE: u64 = 0x21;
+const QOS_USER_INITIATED: u64 = 0x19;
+
+/// The class `MACBOX_THREAD_QOS` (value given) asks for: unset, empty, `1`
+/// or `user-interactive` user-interactive; `user-initiated`; `0` or `off`
+/// nothing (as before the switch). Anything else: user-interactive.
+fn thread_qos_class_for(value: Option<&str>) -> Option<u64> {
+    match value.map(str::trim) {
+        Some("0" | "off" | "false") => None,
+        Some("user-initiated") => Some(QOS_USER_INITIATED),
+        _ => Some(QOS_USER_INTERACTIVE),
+    }
+}
+
+/// [`thread_qos_class_for`] of `MACBOX_THREAD_QOS`, read once. MacBox's
+/// Metal submit and completion threads and the title's presenting thread
+/// ask for it: a latency class keeps them on performance cores and wakes
+/// them promptly (MetalX measured about 11% less mean frame time on M3
+/// Max). Under Wine the class itself is refused and only its Mach tiers
+/// are set; nothing else changes.
+pub(crate) fn thread_qos_class() -> Option<u64> {
+    static CLS: OnceLock<Option<u64>> = OnceLock::new();
+    *CLS.get_or_init(|| thread_qos_class_for(std::env::var("MACBOX_THREAD_QOS").ok().as_deref()))
+}
+
+#[cfg(test)]
+mod thread_qos_tests {
+    use super::*;
+
+    #[test]
+    fn thread_qos_is_user_interactive_unless_turned_off() {
+        assert_eq!(thread_qos_class_for(None), Some(QOS_USER_INTERACTIVE));
+        assert_eq!(thread_qos_class_for(Some("")), Some(QOS_USER_INTERACTIVE));
+        assert_eq!(thread_qos_class_for(Some("user-interactive")), Some(QOS_USER_INTERACTIVE));
+        assert_eq!(thread_qos_class_for(Some("user-initiated")), Some(QOS_USER_INITIATED));
+        assert_eq!(thread_qos_class_for(Some("0")), None);
+        assert_eq!(thread_qos_class_for(Some(" off ")), None);
     }
 }

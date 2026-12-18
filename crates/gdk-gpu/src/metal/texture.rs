@@ -84,7 +84,16 @@ pub(crate) struct MetalTexture {
     /// Depth of a 3D texture, else array slices.
     pub(crate) depth_or_layers: u32,
     pub(crate) mips: u32,
+    /// mac: made over the title's own memory (`MACBOX_TARGETS_IN_TITLE`):
+    /// Metal's bytes are in that memory, so nothing copies into it.
+    pub(crate) placed: bool,
+    /// mac: a no-copy buffer over the title memory a placed texture is made
+    /// over, when that memory is pages of more than one run (0: none).
+    place_buf: Handle,
     pub(crate) samples: u32,
+    /// Made sparse (`MACBOX_TEX_SPARSE`): a subresource has memory only
+    /// once something was written into it, and reads zero until then.
+    pub(crate) sparse: bool,
     /// The GPU writes it (render target, depth, unordered access): never
     /// uploaded from title memory.
     pub(crate) target: bool,
@@ -145,6 +154,9 @@ struct RefreshState {
     /// 1: all zeros / unmapped, >= 4: non-zero `hash_bytes`).
     page_hashes: Vec<u64>,
     unmapped: BTreeSet<usize>,
+    /// Local (sparse textures): per subresource, whether non-zero texels were
+    /// uploaded since it last went back to zeros (so it has memory).
+    live: Vec<bool>,
 }
 
 // SAFETY: the texture's memory address is only read; the handles are
@@ -164,6 +176,9 @@ impl Drop for MetalTexture {
         }
         if self.handle != 0 {
             super::memory::bury(self.handle);
+        }
+        if self.place_buf != 0 {
+            super::memory::bury(self.place_buf);
         }
     }
 }
@@ -218,30 +233,105 @@ pub(crate) fn forget_at(memory: u64) {
     drop(evicted);
 }
 
+/// mac: `MACBOX_METAL_EVICT_CLOCK=1` (off by default): [`evict_unused`]
+/// also runs by the clock. Its pass comes every 30 presented frames and a
+/// texture is cold 60 or 300 presented frames after its last use: a second,
+/// and 2 or 10 seconds, at the 30 frames a second those were chosen for.
+/// When the title presents a frame a second (streaming a new area in), the
+/// pass comes every half minute and nothing is cold for one to five
+/// minutes, so unused textures pile up past the cache's marks just when
+/// memory is shortest. With the switch a pass also comes once a second, and
+/// a texture's age is the 30 Hz ticks since the frame of its last use was
+/// presented where that is more than the frames since. What is evicted is
+/// unchanged (textures no heap slot names); evicted sooner, one named again
+/// soon after is made and uploaded again.
+pub(crate) fn evict_clock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MACBOX_METAL_EVICT_CLOCK");
+        if on {
+            tracing::info!(
+                "MACBOX_METAL_EVICT_CLOCK=1: unused textures are evicted by the clock too (a pass a second, ages in 30 Hz ticks), not by presented frames alone"
+            );
+        }
+        on
+    })
+}
+
+/// Whether eviction goes by the clock too: asked for by [`evict_clock`], or
+/// by a budget (`MACBOX_METAL_TEXTURE_BUDGET_MB`), which would not hold
+/// while frames come slowly otherwise.
+fn evict_by_clock() -> bool {
+    evict_clock() || super::ram::texture_budget().is_some()
+}
+
+/// A 30 Hz frame in milliseconds: the tick [`evict_clock`] ages by.
+const CLOCK_TICK_MS: u64 = 33;
+/// Milliseconds between [`evict_clock`]'s passes.
+const CLOCK_PASS_MS: u64 = 1000;
+/// Presents whose times are kept. A frame further back is older in frames
+/// alone than any age asked for.
+const CLOCK_FRAMES: usize = 1024;
+/// By frame number modulo [`CLOCK_FRAMES`]: the frame's low 32 bits and the
+/// milliseconds (low 32 bits) at its present; all ones: none.
+static CLOCK_PRESENTS: [AtomicU64; CLOCK_FRAMES] = [const { AtomicU64::new(u64::MAX) }; CLOCK_FRAMES];
+static CLOCK_LAST_PASS_MS: AtomicU64 = AtomicU64::new(0);
+
+fn clock_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+fn clock_note(presents: &[AtomicU64], frame: u64, now_ms: u64) {
+    presents[frame as usize % presents.len()].store((frame & 0xffff_ffff) << 32 | (now_ms & 0xffff_ffff), Ordering::Relaxed);
+}
+
+/// The milliseconds since `frame` was presented, if its present is kept.
+fn clock_since(presents: &[AtomicU64], frame: u64, now_ms: u64) -> Option<u64> {
+    let kept = presents[frame as usize % presents.len()].load(Ordering::Relaxed);
+    (kept != u64::MAX && kept >> 32 == frame & 0xffff_ffff)
+        .then(|| u64::from((now_ms as u32).wrapping_sub(kept as u32)))
+}
+
+/// A texture's age in frames at frame `frame`: the presented frames since
+/// its last use, or with the clock (`since_ms`: the time since that frame's
+/// present) the 30 Hz ticks since, where that is more. Never less than the
+/// frames: the clock only makes a texture older.
+fn evict_age(frame: u64, last_used: u64, since_ms: Option<u64>) -> u64 {
+    let frames = frame.saturating_sub(last_used);
+    since_ms.map_or(frames, |ms| frames.max(ms / CLOCK_TICK_MS))
+}
+
+/// At the present of frame `frame`, with [`evict_clock`]: notes its time,
+/// and says whether a pass of [`evict_unused`] is due by the clock.
+pub(crate) fn evict_clock_due(frame: u64) -> bool {
+    if !evict_by_clock() {
+        return false;
+    }
+    let now = clock_ms();
+    clock_note(&CLOCK_PRESENTS, frame, now);
+    let last = CLOCK_LAST_PASS_MS.load(Ordering::Relaxed);
+    now.saturating_sub(last) >= CLOCK_PASS_MS
+        && CLOCK_LAST_PASS_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
 /// Evicts cold, unreferenced non-target `MetalTexture`s (`live_slots == 0`) from
 /// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal.
 pub(crate) fn evict_unused(frame: u64) {
-    // Size the texture cache budget from both the emulated console's memory
-    // footprint and the host GPU's recommended working set: large enough to
-    // keep initial-load and active-area textures warm (0 load-time evictions),
-    // yet bounded so long movement sessions never push wired Metal residency
-    // into kernel memory pressure on top of wrapped title memory buffers.
-    let ws = super::working_set();
+    // mac: ages by the clock too (`MACBOX_METAL_EVICT_CLOCK`).
+    let clock_now = evict_by_clock().then(clock_ms);
+    let age = |last_used: u64| {
+        evict_age(frame, last_used, clock_now.and_then(|now| clock_since(&CLOCK_PRESENTS, last_used, now)))
+    };
+    // The cache's marks: sized from the emulated console's memory and the
+    // host GPU's recommended working set, or from a budget
+    // (`super::ram::marks`).
     let console_ram: u64 = match crate::console::current() {
         crate::console::Console::SeriesX => 14 << 30,
         crate::console::Console::SeriesS => 8 << 30,
     };
-    let (unused_high, unused_low, total_high, hard_high) = if ws > 0 {
-        let uh = (console_ram / 4).min(ws / 8).clamp(1 << 30, 3 << 30);
-        let ul = uh / 2;
-        let th = (console_ram * 3 / 4).min(ws / 4).clamp(4 << 30, 10 << 30);
-        let hh = th.saturating_add(2 << 30).min(ws * 3 / 8).max(th);
-        (uh, ul, th, hh)
-    } else {
-        let uh = (console_ram / 4).clamp(1 << 30, 3 << 30);
-        let th = (console_ram * 3 / 4).clamp(4 << 30, 10 << 30);
-        (uh, uh / 2, th, th.saturating_add(2 << 30))
-    };
+    let super::ram::Marks { unused_high, unused_low, total_high, hard_high } =
+        super::ram::marks(console_ram, super::working_set(), super::ram::texture_budget());
     let (live_b, unused_b, mut cands) = {
         let (mut lb, mut ub) = (0u64, 0u64);
         for shard in &TEXTURES {
@@ -258,6 +348,7 @@ pub(crate) fn evict_unused(frame: u64) {
                 }
             }
         }
+        note_budget_short(lb, total_high);
         let unused_floor = if lb + ub > hard_high { 0 } else { (unused_low / 2).min(256 << 20) };
         if ub <= unused_floor || (ub <= unused_high && lb + ub <= total_high) {
             return;
@@ -272,7 +363,7 @@ pub(crate) fn evict_unused(frame: u64) {
                     continue;
                 }
                 let lu = t.last_used.load(Ordering::Relaxed);
-                if frame.saturating_sub(lu) >= min_age {
+                if age(lu) >= min_age {
                     cands.push((lu, k, t.memory, t.est_bytes));
                 }
             }
@@ -315,10 +406,11 @@ pub(crate) fn evict_unused(frame: u64) {
                     let ok = m.get(&k).is_some_and(|t| {
                         !t.target
                             && t.live_slots.load(Ordering::Acquire) == 0
-                            && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= min_age
+                            && age(t.last_used.load(Ordering::Relaxed)) >= min_age
                     });
                     if ok && let Some(t) = m.remove(&k) {
                         t.evicted.store(true, Ordering::Release);
+                        super::ram::note_evicted(ram_key(mem, &k), t.est_bytes);
                         by_remove.push((mem, k));
                         evicted.push(t);
                     }
@@ -343,6 +435,149 @@ pub(crate) fn evict_unused(frame: u64) {
     }
 }
 
+/// Says once, with a budget (`MACBOX_METAL_TEXTURE_BUDGET_MB`), when the
+/// copies a descriptor heap slot names (`live`, `live_b` bytes) alone are
+/// past it (`total_high`): those are never evicted, so the budget cannot hold
+/// and every pass evicts all the unused copies it may instead.
+fn note_budget_short(live_b: u64, total_high: u64) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if live_b > total_high && super::ram::texture_budget().is_some() && !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            live_mb = live_b >> 20,
+            budget_mb = total_high >> 20,
+            "MACBOX_METAL_TEXTURE_BUDGET_MB cannot hold: copies a descriptor heap slot names are never evicted and alone exceed it; unused copies are evicted early instead (uploaded again when named, see the memory line's returned=)"
+        );
+    }
+}
+
+/// A texture's key as `super::ram` remembers evictions: its memory and a
+/// hash of the whole key.
+fn ram_key(memory: usize, key: &(MemoryKey, u64)) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    (memory, hasher.finish())
+}
+
+/// The textures by what holds them, for the `memory:` line.
+pub(crate) fn counts() -> super::ram::Textures {
+    let mut all = super::ram::Textures::default();
+    for shard in &TEXTURES {
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = map.as_ref() else { continue };
+        for t in m.values() {
+            if t.target && t.written.load(Ordering::Relaxed) == u64::MAX {
+                all.targets_never_rendered.0 += 1;
+                all.targets_never_rendered.1 += t.est_bytes;
+            }
+            let sum = if t.target {
+                &mut all.targets
+            } else if t.live_slots.load(Ordering::Relaxed) > 0 {
+                &mut all.live
+            } else {
+                &mut all.unused
+            };
+            sum.0 += 1;
+            sum.1 += t.est_bytes;
+        }
+    }
+    all
+}
+
+/// For `super::ram`'s `metal copies` line (with `MACBOX_METAL_STATS`): the
+/// copies none of whose source memory is wrapped any longer (the title
+/// unmapped it, so the copy can only come back with new bytes), as (count,
+/// estimated bytes): those no heap slot names, and those one still does.
+pub(crate) fn unmapped_copies() -> [(u64, u64); 2] {
+    let mut copies: Vec<(usize, u64, bool)> = Vec::new();
+    for shard in &TEXTURES {
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = map.as_ref() else { continue };
+        copies.extend(
+            m.values()
+                .filter(|t| !t.target)
+                .map(|t| (t.memory, t.est_bytes, t.live_slots.load(Ordering::Relaxed) > 0)),
+        );
+    }
+    // Outside the shards' locks: the wraps have their own.
+    let mut sums = [(0, 0); 2];
+    for (memory, bytes, live) in copies {
+        if super::memory::range_unwrapped(memory, memory.saturating_add(bytes as usize)) {
+            sums[usize::from(live)].0 += 1;
+            sums[usize::from(live)].1 += bytes;
+        }
+    }
+    sums
+}
+
+/// The render targets for `super::ram`'s `metal targets` line (with
+/// `MACBOX_METAL_STATS`): each one's shape and when it was last rendered.
+pub(crate) fn target_rows() -> Vec<super::ram::TargetRow> {
+    let frame = crate::frame::current();
+    let mut rows = Vec::new();
+    for shard in &TEXTURES {
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = map.as_ref() else { continue };
+        for t in m.values().filter(|t| t.target) {
+            let written = t.written.load(Ordering::Relaxed);
+            rows.push(super::ram::TargetRow {
+                format: t.format,
+                size: (t.width, t.height, t.depth_or_layers),
+                mips: t.mips,
+                samples: t.samples,
+                render: t.usage & 4 != 0,
+                bytes: t.est_bytes,
+                idle_frames: (written != u64::MAX).then(|| frame.saturating_sub(written)),
+            });
+        }
+    }
+    rows
+}
+
+/// The sparse textures' part of [`debug_stats`]: how many, their
+/// size as ordinary textures, tiles mapped, placement heaps, and the bytes
+/// saved (ordinary size minus heaps).
+pub(super) fn sparse_stats_text() -> String {
+    let Some(m) = super::metal() else { return String::from("sparse=none") };
+    let s = m.sparse_stats();
+    if s.available == 0 || s.textures + s.heaps == 0 {
+        return String::from("sparse=none");
+    }
+    format!(
+        "sparse={}(dense={}M mapped={}M heaps={}/{}M saved={}M maps={} unmaps={} fills={} released={} fallback={})",
+        s.textures,
+        s.dense_bytes >> 20,
+        s.mapped_bytes >> 20,
+        s.heaps,
+        s.heap_bytes >> 20,
+        (s.dense_bytes as i64 - s.heap_bytes as i64) >> 20,
+        s.maps,
+        s.unmaps,
+        s.zero_fills,
+        s.released,
+        s.fallbacks
+    )
+}
+
+/// Live copies that start at the same memory as another: `tex_dup=<starts
+/// with more than one copy>(<bytes beyond the largest copy of each>M
+/// same=<of those, copies of the very shape of another, so in another
+/// pixel format alone>M)`. Sorts `live`.
+fn dup_text(live: &mut [(usize, u64, (u64, u32, u32, u32, u32))]) -> String {
+    live.sort_unstable_by_key(|&(memory, bytes, shape)| (memory, shape, std::cmp::Reverse(bytes)));
+    let (mut starts, mut extra, mut same) = (0u64, 0u64, 0u64);
+    for group in live.chunk_by(|a, b| a.0 == b.0) {
+        if group.len() < 2 {
+            continue;
+        }
+        starts += 1;
+        let largest = group.iter().map(|g| g.1).max().unwrap_or(0);
+        extra += group.iter().map(|g| g.1).sum::<u64>() - largest;
+        same += group.chunk_by(|a, b| a.2 == b.2).map(|s| s.iter().skip(1).map(|g| g.1).sum::<u64>()).sum::<u64>();
+    }
+    format!("tex_dup={starts}({}M same={}M)", extra >> 20, same >> 20)
+}
+
 /// Diagnostic breakdown of `TEXTURES` (called only when `MACBOX_METAL_STATS` is set).
 pub(crate) fn debug_stats() -> String {
     let (mut t_cnt, mut t_b) = (0u64, 0u64);
@@ -353,6 +588,9 @@ pub(crate) fn debug_stats() -> String {
     let (mut un_cnt, mut un_b) = (0u64, 0u64);
     let (mut uploaded_b, mut h0_b, mut unmap_b, mut zero_sub_b, mut unwrapped_z_b, mut trim_save_b) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut live_ranges: Vec<(usize, usize)> = Vec::new();
+    // Live copies by start: (memory, bytes, shape) to tell copies of the
+    // same memory apart (`tex_dup`).
+    let mut live_shapes: Vec<(usize, u64, (u64, u32, u32, u32, u32))> = Vec::new();
     for shard in &TEXTURES {
         let map = shard.read().unwrap_or_else(|e| e.into_inner());
         let Some(m) = map.as_ref() else { continue };
@@ -367,6 +605,7 @@ pub(crate) fn debug_stats() -> String {
                 l_cnt += 1;
                 l_b += t.est_bytes;
                 live_ranges.push((t.memory, t.memory.saturating_add(t.est_bytes as usize)));
+                live_shapes.push((t.memory, t.est_bytes, (t.kind, t.width, t.height, t.depth_or_layers, t.mips)));
             } else {
                 u_cnt += 1;
                 u_b += t.est_bytes;
@@ -428,10 +667,11 @@ pub(crate) fn debug_stats() -> String {
         }
     }
     uniq_b += (cur_e - cur_s) as u64;
+    let dup = dup_text(&mut live_shapes);
     let remade = REMADE.lock().unwrap_or_else(|e| e.into_inner()).len();
     format!(
-        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade}",
-        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, u_b >> 20, un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20
+        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) {dup} remade={remade} {}",
+        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, u_b >> 20, un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20, sparse_stats_text()
     )
 }
 /// Compact entry in [`VIEWED`] carrying a cached copy of `tracked_bit` so
@@ -547,6 +787,9 @@ struct UploadCmd {
     slice: u32,
     origin: [u32; 3],
     size: [u32; 3],
+    /// The upload is all zeros over the whole subresource of a sparse
+    /// texture, which then gives its memory back ([`Stream::sparse_unmap`]).
+    unmap: bool,
 }
 
 /// Dirty pages/checksum taken for one texture in Phase 1 before parallel detiling.
@@ -832,7 +1075,12 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         let mut stagings = Vec::new();
         for (cmds, staging) in results {
             for c in cmds {
+                {
                 stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                if c.unmap {
+                    stream.sparse_unmap(c.tex, c.mip, c.slice);
+                }
+            }
             }
             if let Some(s) = staging {
                 stagings.push(s);
@@ -846,7 +1094,12 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
         }
         for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+            {
+                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                if c.unmap {
+                    stream.sparse_unmap(c.tex, c.mip, c.slice);
+                }
+            }
         }
         batch.finish().into_iter().collect()
     }
@@ -1081,7 +1334,12 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 UP_BYTES_N.fetch_add(b, Ordering::Relaxed);
             }
             for c in cmds {
+                {
                 stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                if c.unmap {
+                    stream.sparse_unmap(c.tex, c.mip, c.slice);
+                }
+            }
             }
             if let Some(s) = staging {
                 stagings.push(s);
@@ -1106,7 +1364,12 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             UP_BYTES_N.fetch_add(b, Ordering::Relaxed);
         }
         for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+            {
+                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                if c.unmap {
+                    stream.sparse_unmap(c.tex, c.mip, c.slice);
+                }
+            }
         }
         batch.finish().into_iter().collect()
     };
@@ -1203,6 +1466,9 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         more = t.usage;
     }
     let t = Arc::new(make(memory, desc, more)?);
+    if !t.target {
+        super::ram::note_made(ram_key(memory, &key), t.est_bytes);
+    }
     let inserted_new = map.insert(key, t.clone());
     if let Some(old) = inserted_new {
         old.evicted.store(true, Ordering::Release);
@@ -1248,6 +1514,343 @@ fn usage_for(desc: &ResourceDesc) -> u64 {
     1 | 0x10
         | if desc.flags & (RENDER_TARGET | DEPTH_FLAG) != 0 { 4 } else { 0 }
         | if desc.flags & UNORDERED != 0 && writable { 2 } else { 0 }
+}
+
+/// mac: whether render targets go over the title's own memory
+/// (`MACBOX_TARGETS_IN_TITLE=1`, off by default), as on the console,
+/// instead of in memory of their own: the title's pages under a target are
+/// resident whether anything is in them or not, so a target in memory of
+/// its own is held twice. Needs the physical sections in placement heaps
+/// (`crate::alias::MetalPhysicalHeap`): a target is placed in the heap of
+/// the section its memory is in, and stays in memory of its own when its
+/// memory is in no section, when Metal's size or alignment for it does not
+/// fit there, or when anything else fails. The picture is the same; the
+/// title's memory under such a target then holds Metal's bytes, not the
+/// console's layout, so a title reading a target back on the CPU reads
+/// other bytes (the kinds `crate::texback` copies back are left in memory
+/// of their own), and a target nothing has drawn into yet holds what the
+/// title's memory held, not zeros.
+pub(crate) fn targets_in_title() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_TARGETS_IN_TITLE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("MACBOX_TARGETS_IN_TITLE=1: render targets are made over the title's own memory where they fit");
+        }
+        on
+    })
+}
+
+/// mac: `MACBOX_TARGETS_SCATTERED=1` (with `MACBOX_TARGETS_IN_TITLE=1`; off
+/// by default): targets whose memory is in no physical section, or is
+/// pages of more than one run of one, are made as linear textures over a
+/// no-copy buffer of the title's memory where their format allows. Such a
+/// buffer keeps the title's pages after the title frees them (the texture
+/// stays for heap slots that may still name it), and Metal counts a new
+/// one against its working set.
+fn targets_scattered() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_TARGETS_SCATTERED").is_ok_and(|v| v.trim() == "1");
+        if on && targets_in_title() {
+            tracing::info!("MACBOX_TARGETS_SCATTERED=1: targets outside the physical sections are made as linear textures over title memory");
+        }
+        on
+    })
+}
+
+/// mac: the buffers of the physical sections that fill a placement heap
+/// (`crate::alias::MetalPhysicalHeap`), which targets are placed in.
+static SECTIONS: Mutex<Vec<Handle>> = Mutex::new(Vec::new());
+
+/// A physical section's buffer `handle` fills a placement heap.
+pub(crate) fn section_made(handle: Handle) {
+    SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).push(handle);
+}
+
+/// The section of buffer `handle` is released.
+pub(crate) fn section_gone(handle: Handle) {
+    SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&h| h != handle);
+}
+
+fn in_section(handle: Handle) -> bool {
+    SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).contains(&handle)
+}
+
+/// What became of placing a target ([`PLACE_STATS`]' slots).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placing {
+    /// In the heap of the physical section its memory is in.
+    Placed = 0,
+    /// Its memory is not wrapped.
+    NoWrap = 1,
+    /// Metal refused it there (size, alignment, a run of pages too short)
+    /// and its format has no linear texture.
+    NotLinear = 2,
+    /// Metal refused it there and its format has a linear texture.
+    Refused = 3,
+    /// A linear texture over scattered pages (`MACBOX_TARGETS_SCATTERED`).
+    Scattered = 4,
+    /// Of a kind copied back to the title: left in memory of its own.
+    CopiedBack = 5,
+    /// Its memory is in no physical section.
+    NoSection = 6,
+}
+
+/// Whether a target at a place whose buffer is a section's (`section`) is
+/// tried there, and what it counts as when it is not: only sections'
+/// placement heaps take targets unless `scattered` asks for linear
+/// textures over any wrapped memory.
+fn placing_allowed(section: bool, scattered: bool) -> Result<(), Placing> {
+    if section || scattered { Ok(()) } else { Err(Placing::NoSection) }
+}
+
+/// mac: targets by what became of placing them ([`Placing`]), as count and
+/// bytes of the title's size.
+static PLACE_STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+/// For `super::ram`'s `memory:` report: the targets made over title memory
+/// so far and those that could not be (count, bytes of the title's size).
+pub(crate) fn placed_counts() -> [(u64, u64); 2] {
+    let v = |i: usize| (PLACE_STATS[i * 2].load(Ordering::Relaxed), PLACE_STATS[i * 2 + 1].load(Ordering::Relaxed));
+    let (placed, scattered) = (v(0), v(4));
+    let missed = [v(1), v(2), v(3), v(5), v(6)].iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    [(placed.0 + scattered.0, placed.1 + scattered.1), missed]
+}
+
+/// For `super::ram`'s `memory:` report: the textures over title memory
+/// that are held now (count, bytes they would take in memory of their own).
+pub(crate) fn placed_live() -> (u64, u64) {
+    let mut live = (0, 0);
+    for shard in &TEXTURES {
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
+        for t in map.iter().flat_map(|m| m.values()).filter(|t| t.placed) {
+            live.0 += 1;
+            live.1 += t.est_bytes;
+        }
+    }
+    live
+}
+
+/// What a texture over title memory may take there: Metal's size must fit
+/// both the title's own size for the texture and what is left of the run
+/// of pages it starts in.
+fn place_limit(title: u64, left: usize) -> u64 {
+    title.min(left as u64)
+}
+
+/// mac: `args` made over title memory `memory` (a placement heap's
+/// physical section, or a linear texture over a no-copy wrap), if Metal's
+/// size fits both the wrap and the title's own size for the texture.
+fn place_in_title(m: &super::Metal, memory: usize, desc: &ResourceDesc, mut args: TextureArgs) -> Option<(Object, Handle)> {
+    if !targets_in_title() || memory == 0 {
+        return None;
+    }
+    let title = crate::resource::texture_layout(desc).map(|t| t.size).unwrap_or(0);
+    let count = |slot: usize| {
+        PLACE_STATS[slot * 2].fetch_add(1, Ordering::Relaxed);
+        PLACE_STATS[slot * 2 + 1].fetch_add(title, Ordering::Relaxed);
+    };
+    // The title's code reads these on the CPU from a host copy tiled back
+    // into its memory: Metal's bytes there would not be the layout it reads.
+    if desc.dimension == TEXTURE_2D && crate::texback::kind_copied_back(desc.width, desc.height, desc.format) {
+        count(Placing::CopiedBack as usize);
+        return None;
+    }
+    let linear = args.kind == kind::TWO
+        && args.levels == 1
+        && args.layers <= 1
+        && !format::has_depth(args.format)
+        && !format::has_stencil(args.format);
+    args.place_row = match crate::resource::element(desc.format) {
+        Some((bytes, 1)) if linear => bytes * args.width,
+        _ => 0,
+    };
+    let scattered = targets_scattered();
+    let mut reason = Placing::NoWrap;
+    let made = (|| {
+        if title == 0 {
+            return None;
+        }
+        // The buffer its memory is in, and how far that goes on under it
+        // (views of a section mapped side by side continue one another).
+        let (handle, offset, left) = super::memory::run_in_buffer(memory, title as usize)?;
+        if let Err(why) = placing_allowed(in_section(handle), scattered) {
+            reason = why;
+            return None;
+        }
+        reason = if args.place_row == 0 { Placing::NotLinear } else { Placing::Refused };
+        args.place = handle;
+        args.place_offset = offset;
+        args.place_limit = place_limit(title, left);
+        if let Some(t) = m.texture(args) {
+            reason = Placing::Placed;
+            return Some((t, 0));
+        }
+        // Pages of more than one run under it: a no-copy buffer over the
+        // title's contiguous addresses of them, and a linear texture over
+        // that (`MACBOX_TARGETS_SCATTERED=1`).
+        if args.place_row == 0 || !scattered {
+            return None;
+        }
+        let row = args.place_row.next_multiple_of(256);
+        let need = row.saturating_mul(args.height);
+        if need > title {
+            return None;
+        }
+        let len = (need as usize).next_multiple_of(16 << 10);
+        let w = super::memory::wrap_writable(m, memory, len)?;
+        args.place = w.handle;
+        args.place_offset = 0;
+        args.place_limit = need;
+        args.place_row = row;
+        match m.texture(args) {
+            Some(t) => {
+                reason = Placing::Scattered;
+                Some((t, w.handle))
+            }
+            None => {
+                super::memory::bury(w.handle);
+                None
+            }
+        }
+    })();
+    count(reason as usize);
+    let total = PLACE_STATS.iter().step_by(2).map(|c| c.load(Ordering::Relaxed)).sum::<u64>();
+    if total.is_power_of_two() || total.is_multiple_of(256) {
+        let v = |i: usize| (PLACE_STATS[i * 2].load(Ordering::Relaxed), PLACE_STATS[i * 2 + 1].load(Ordering::Relaxed) >> 20);
+        tracing::info!(
+            placed = ?v(0),
+            scattered = ?v(4),
+            no_wrap = ?v(1),
+            no_section = ?v(6),
+            not_linear = ?v(2),
+            refused = ?v(3),
+            copied_back = ?v(5),
+            "metal: render targets over title memory (count, MiB)"
+        );
+    }
+    if made.is_some() {
+        note_placed(&mut PLACED_AT.lock().unwrap_or_else(|e| e.into_inner()), memory, memory + title as usize);
+    }
+    made
+}
+
+/// Notes title memory `start..end` as under a placed texture. A second
+/// texture at the same start (the first remade with more uses) keeps the
+/// longer end, so that an unmapping under either finds them.
+fn note_placed(placed: &mut std::collections::BTreeMap<usize, usize>, start: usize, end: usize) {
+    let e = placed.entry(start).or_insert(end);
+    *e = (*e).max(end);
+}
+
+/// mac: title memory under placed textures (start to end).
+static PLACED_AT: Mutex<std::collections::BTreeMap<usize, usize>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// The starts in `placed` (start to end) of the ranges that overlap one of
+/// `ranges` (address and length; a length of 0 is one byte), sorted, and
+/// taken out of `placed`. No placed range is longer than `longest`.
+fn placed_hits(placed: &mut std::collections::BTreeMap<usize, usize>, ranges: &[(usize, usize)], longest: usize) -> Vec<usize> {
+    let mut hits = Vec::new();
+    for &(at, len) in ranges {
+        let end = at.saturating_add(len.max(1));
+        // Starts before `end` whose end is after `at`.
+        for (&s, &e) in placed.range(..end).rev() {
+            if e > at {
+                hits.push(s);
+            }
+            if s.saturating_add(longest) < at {
+                break;
+            }
+        }
+    }
+    hits.sort_unstable();
+    hits.dedup();
+    for s in &hits {
+        placed.remove(s);
+    }
+    hits
+}
+
+/// A placed texture's memory is no longer than this: Metal's size for one
+/// fits a heap texture's limit, and the walk back in [`placed_hits`] stops
+/// this far below the range.
+const PLACED_LONGEST: usize = 1 << 30;
+
+/// mac: the title unmaps or remaps pages in `ranges` (`len` 0: one page):
+/// placed textures over them go, to be made again over the new pages.
+pub(crate) fn placed_unmapped(ranges: &[(usize, usize)]) {
+    if !targets_in_title() {
+        return;
+    }
+    let hits = {
+        let mut placed = PLACED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if placed.is_empty() {
+            return;
+        }
+        placed_hits(&mut placed, ranges, PLACED_LONGEST)
+    };
+    for memory in hits {
+        // Placed textures are targets, which `BY_MEMORY` does not index:
+        // found by a walk of their shard.
+        let gone: Vec<Arc<MetalTexture>> = {
+            let mut map = texture_shard(memory).write().unwrap_or_else(|e| e.into_inner());
+            map.as_mut().map_or_else(Vec::new, |m| take_placed(m, memory))
+        };
+        if gone.is_empty() {
+            continue;
+        }
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(gone.len() as u64, Ordering::Relaxed) + gone.len() as u64;
+        if n.is_power_of_two() {
+            tracing::info!(n, "metal: placed render targets dropped as their pages were unmapped");
+        }
+        // Heap slots may still name them (they hold no reference).
+        REMADE.lock().unwrap_or_else(|e| e.into_inner()).extend(gone);
+    }
+}
+
+/// Takes the placed textures at `memory` out of `map`, marked evicted so
+/// that whoever still holds one makes it again.
+fn take_placed(map: &mut TextureShardMap, memory: usize) -> Vec<Arc<MetalTexture>> {
+    let gone = take_where(map, |t| t.placed && t.memory == memory);
+    for t in &gone {
+        t.evicted.store(true, Ordering::Release);
+    }
+    gone
+}
+
+/// Takes the values `which` picks out of `map`.
+fn take_where<K: Clone + Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, which: impl Fn(&V) -> bool) -> Vec<V> {
+    let keys: Vec<K> = map.iter().filter(|(_, v)| which(v)).map(|(k, _)| k.clone()).collect();
+    keys.iter().filter_map(|k| map.remove(k)).collect()
+}
+
+/// Whether a CPU-fed texture of `bytes` should be sparse:
+/// `MACBOX_TEX_SPARSE=1` (off by default), at least
+/// `MACBOX_TEX_SPARSE_MIN_KB` KiB (256 by default; smaller ones are mostly
+/// their mip tail and a 16 KiB tile).
+fn sparse_wanted(bytes: u64) -> bool {
+    static SWITCH: OnceLock<(bool, u64)> = OnceLock::new();
+    let (on, min) = *SWITCH.get_or_init(|| {
+        let on = std::env::var("MACBOX_TEX_SPARSE").ok().as_deref() == Some("1");
+        let min = std::env::var("MACBOX_TEX_SPARSE_MIN_KB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(256) << 10;
+        if on {
+            tracing::info!(min_kib = min >> 10, "metal: CPU-fed textures with mips are made sparse (MACBOX_TEX_SPARSE)");
+        }
+        (on, min)
+    });
+    #[cfg(test)]
+    if let Some(forced) = SPARSE_FOR_TESTS.with(|f| f.get()) {
+        return forced && bytes >= min;
+    }
+    on && bytes >= min
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests turn sparse textures on or off for their own thread.
+    pub(crate) static SPARSE_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// A texture for `desc` at `memory`, with `more` usage than it needs.
@@ -1322,7 +1925,14 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
                 .saturating_mul(4)
         })
         .max(4096);
-    let made = m.texture(TextureArgs {
+    // CPU-fed textures with a chain of mips may be made sparse.
+    let want_sparse = !target
+        && samples == 1
+        && mips > 1
+        && (kind == kind::TWO || kind == kind::TWO_ARRAY)
+        && usage & (2 | 4) == 0
+        && sparse_wanted(est_bytes);
+    let args = TextureArgs {
         kind,
         format,
         width: desc.width,
@@ -1334,8 +1944,20 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         usage,
         // Private: the GPU's memory only; uploads come by blit.
         storage: 2,
+        sparse: u64::from(want_sparse),
         ..Default::default()
-    })?;
+    };
+    // mac: a target over the title's own memory where it fits
+    // (`MACBOX_TARGETS_IN_TITLE`), else in memory of its own.
+    let placed_made = if target && samples == 1 { place_in_title(m, memory, desc, args) } else { None };
+    let placed = placed_made.is_some();
+    let (made, place_buf, sparse) = match placed_made {
+        Some((made, buf)) => (made, buf, false),
+        None => {
+            let (made, sparse) = m.texture_made(args)?;
+            (made, 0, sparse)
+        }
+    };
     Some(MetalTexture {
         handle: made.handle,
         resource_id: made.resource_id,
@@ -1346,7 +1968,10 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         height: desc.height.max(1),
         depth_or_layers: if desc.dimension == TEXTURE_3D { depth } else { layers },
         mips,
+        placed,
+        place_buf,
         samples,
+        sparse,
         target,
         gpu_written: AtomicBool::new(target),
         usage,
@@ -1375,6 +2000,13 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
 }
 
 impl MetalTexture {
+    /// Local (tests): the byte span of subresource `sub` (`slice * mips +
+    /// mip`) in the title's memory, from the start of the texture.
+    #[cfg(test)]
+    pub(crate) fn span_of(&self, sub: usize) -> (usize, usize) {
+        self.spans[sub]
+    }
+
     #[inline]
     pub(crate) fn is_evicted(&self) -> bool {
         self.evicted.load(Ordering::Acquire)
@@ -1800,7 +2432,10 @@ impl MetalTexture {
                         height: self.height,
                         depth_or_layers: self.depth_or_layers,
                         mips: self.mips,
+                        placed: false,
+                        place_buf: 0,
                         samples: 1,
+                        sparse: false,
                         target: true,
                         gpu_written: AtomicBool::new(true),
                         usage: 1 | 2 | 0x10,
@@ -1957,7 +2592,12 @@ impl MetalTexture {
         let mut batch = StagingBatch::default();
         self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch, None);
         for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+            {
+                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                if c.unmap {
+                    stream.sparse_unmap(c.tex, c.mip, c.slice);
+                }
+            }
         }
         batch.finish()
     }
@@ -1975,7 +2615,12 @@ impl MetalTexture {
         let mut batch = StagingBatch::default();
         self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch, None);
         for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+            {
+                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                if c.unmap {
+                    stream.sparse_unmap(c.tex, c.mip, c.slice);
+                }
+            }
         }
         batch.finish()
     }
@@ -2077,6 +2722,9 @@ impl MetalTexture {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.hashes.len() != sub_count {
             st.hashes.resize(sub_count, 0);
+        }
+        if self.sparse && st.live.len() != sub_count {
+            st.live.resize(sub_count, false);
         }
         let span = |sub: usize| self.spans.get(sub).copied().unwrap_or((0, len));
         let page = crate::watch::PAGE;
@@ -2415,7 +3063,11 @@ impl MetalTexture {
                             slice,
                             origin: [0, y_px, 0],
                             size: [mip_w, h_px, 1],
+                            unmap: false,
                         });
+                        if self.sparse {
+                            st.live[sub] = true;
+                        }
                         // Sentinel 2: uploaded via partial rows, so `st.hashes[sub] == 0`
                         // ("never uploaded") does not re-upload clean subresources, while
                         // a later full-subresource touch still re-uploads rather than hash-skipping.
@@ -2445,6 +3097,12 @@ impl MetalTexture {
                     }
                     h
                 };
+                // A sparse texture's subresource that held no data since it
+                // was last zero has no memory and reads zero already.
+                if self.sparse && hash == 1 && !st.live[sub] {
+                    st.hashes[sub] = 1;
+                    continue;
+                }
                 let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else {
                     #[cfg(test)]
                     TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
@@ -2486,7 +3144,11 @@ impl MetalTexture {
                     slice,
                     origin: [0; 3],
                     size: [mip_w, mip_h, depth],
+                    unmap: self.sparse && hash == 1,
                 });
+                if self.sparse {
+                    st.live[sub] = hash != 1;
+                }
                 st.hashes[sub] = hash;
                 uploaded_any = true;
             }
@@ -2550,6 +3212,195 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `MACBOX_TARGETS_IN_TITLE`: which placed textures an unmapping of
+    /// title pages hits, and what a texture may take of the title's memory.
+    #[test]
+    fn unmapped_pages_take_the_placed_textures_over_them() {
+        let mut placed = std::collections::BTreeMap::from([(0x1000, 0x3000), (0x4000, 0x5000), (0x9000, 0xa000)]);
+        // A page inside the first, and a range that only touches the start
+        // of the second (its end is exclusive) and none of the third.
+        assert_eq!(placed_hits(&mut placed, &[(0x2000, 0), (0x3000, 0x1000)], 1 << 20), [0x1000]);
+        assert_eq!(placed.keys().copied().collect::<Vec<_>>(), [0x4000, 0x9000], "hits leave the map");
+        // One range over two of them, named twice: each once, sorted.
+        assert_eq!(placed_hits(&mut placed, &[(0x4fff, 0x4002), (0x4000, 0x1000)], 1 << 20), [0x4000, 0x9000]);
+        assert!(placed.is_empty());
+        // Nothing placed, or nothing over the pages: no hits, map kept.
+        assert!(placed_hits(&mut placed, &[(0, usize::MAX)], 1 << 20).is_empty());
+        let mut placed = std::collections::BTreeMap::from([(0x1000, 0x2000)]);
+        assert!(placed_hits(&mut placed, &[(0x2000, 0x1000), (0, 0x1000)], 1 << 20).is_empty());
+        assert_eq!(placed.len(), 1);
+        // The walk back stops `longest` below the range, and still finds a
+        // placed range that long.
+        let mut placed = std::collections::BTreeMap::from([(0x1000, 0x1100), (0x10_0000, 0x20_0000)]);
+        assert_eq!(placed_hits(&mut placed, &[(0x1f_ffff, 0)], 0x10_0000), [0x10_0000]);
+
+        // Two textures at one start: the longer end stays.
+        let mut placed = std::collections::BTreeMap::new();
+        note_placed(&mut placed, 0x1000, 0x9000);
+        note_placed(&mut placed, 0x1000, 0x3000);
+        note_placed(&mut placed, 0x2_0000, 0x2_1000);
+        assert_eq!(placed_hits(&mut placed, &[(0x8000, 0)], 1 << 20), [0x1000]);
+        assert_eq!(placed.keys().copied().collect::<Vec<_>>(), [0x2_0000]);
+
+        // Only a section's placement heap takes a target, unless linear
+        // textures over any wrapped memory were asked for.
+        assert_eq!(placing_allowed(true, false), Ok(()));
+        assert_eq!(placing_allowed(false, false), Err(Placing::NoSection));
+        assert_eq!(placing_allowed(false, true), Ok(()));
+        assert_eq!(placing_allowed(true, true), Ok(()));
+        section_made(0x51);
+        section_made(0x52);
+        assert!(in_section(0x51) && in_section(0x52) && !in_section(0x53));
+        section_gone(0x51);
+        assert!(!in_section(0x51) && in_section(0x52));
+        section_gone(0x52);
+
+        // Metal's size must fit the title's own and the run of pages left.
+        assert_eq!(place_limit(0x8000, 0x10000), 0x8000);
+        assert_eq!(place_limit(0x8000, 0x3000), 0x3000);
+        assert_eq!(place_limit(0, 0x3000), 0);
+
+        // Taking by what a value is, not by its key: the rest stays.
+        let mut map = HashMap::from([(1, (true, 7usize)), (2, (false, 7)), (3, (true, 8)), (4, (true, 7))]);
+        let mut gone = take_where(&mut map, |&(placed, memory)| placed && memory == 7);
+        gone.sort_unstable();
+        assert_eq!(gone, [(true, 7), (true, 7)]);
+        let mut left: Vec<_> = map.keys().copied().collect();
+        left.sort_unstable();
+        assert_eq!(left, [2, 3]);
+    }
+
+    /// With `MACBOX_TARGETS_IN_TITLE=1` in the environment (nothing to check
+    /// without): a target whose memory is views of a physical section is
+    /// made in the section's heap, draws and reads like any other and leaves
+    /// its bytes in the title's memory; one the section has no room for, and
+    /// one in memory of no section, are made in memory of their own.
+    #[test]
+    fn a_target_in_a_sections_memory_is_placed_there_and_any_other_is_made_apart() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let name = "a_target_in_a_sections_memory_is_placed_there_and_any_other_is_made_apart";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        if !targets_in_title() || !crate::watch::rosetta() {
+            eprintln!("{name}: needs MACBOX_TARGETS_IN_TITLE=1 and Rosetta; nothing to check");
+            return;
+        }
+        const PAGE: usize = 64 << 10;
+        const PAGES: usize = 16;
+        const RGBA8_UNORM: u32 = 28;
+        let section = crate::alias::MetalPhysicalHeap::new(PAGES * PAGE).expect("a physical section");
+        assert!(in_section(section.slice(0).0), "with the switch on a section fills a placement heap");
+        // SAFETY: fresh pages of ours, mapped onto the section below and
+        // read only when the GPU is done.
+        let alloc = |len: usize| unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        let (base, plain, out) = (alloc(PAGES * PAGE), alloc(PAGES * PAGE), alloc(PAGES * PAGE));
+        assert!(base != 0 && plain != 0 && out != 0);
+        // The title maps the section a page at a time, side by side.
+        for k in 0..PAGES {
+            // SAFETY: our committed view; the section outlives it.
+            assert!(unsafe { section.alias_view(base + k * PAGE, k * PAGE, PAGE) }, "alias_view page {k}");
+            let (handle, offset, gpu) = section.slice(k * PAGE);
+            super::super::memory::wrap_slice(base + k * PAGE, PAGE, handle, offset, gpu);
+        }
+        super::super::memory::wrap(plain, PAGES * PAGE);
+        // SAFETY: the views and pages made above.
+        let bytes = |at: usize| unsafe { std::slice::from_raw_parts_mut(at as *mut u8, PAGES * PAGE) };
+        bytes(base).fill(0xa5);
+        bytes(plain).fill(0xa5);
+
+        let desc = crate::resource::test_target_desc(256, 256, RGBA8_UNORM, RENDER_TARGET);
+        let title = crate::resource::texture_layout(&desc).expect("layout").size as usize;
+        let [placed_before, missed_before] = placed_counts();
+        // Two pages into the section: placed, over views that continue one another.
+        let at = base + 2 * PAGE;
+        let placed = make(at, &desc, 0).expect("a target in the section");
+        assert!(placed.target && placed.placed, "a target at a section's memory is made over it (title size {title:#x})");
+        // At the section's last page: no room for it there.
+        let short = make(base + (PAGES - 1) * PAGE, &desc, 0).expect("a target made apart");
+        assert!(!short.placed, "a target the section has no room for is made in memory of its own");
+        // In memory of no section.
+        let apart = make(plain, &desc, 0).expect("a target made apart");
+        assert_eq!(apart.placed, targets_scattered(), "outside the sections only MACBOX_TARGETS_SCATTERED places");
+        let [placed_after, missed_after] = placed_counts();
+        let made_over = 1 + u64::from(apart.placed);
+        assert_eq!((placed_after.0 - placed_before.0, missed_after.0 - missed_before.0), (made_over, 3 - made_over));
+
+        // All three draw and read alike.
+        let w = m.wrap(out as *const u8, PAGES * PAGE).expect("wrap");
+        let errors_before = m.errors();
+        let mut s = super::super::Stream::default();
+        for (k, t) in [&placed, &short, &apart].iter().enumerate() {
+            let clear = super::super::stream::Attachment { texture: t.handle, load: 1, store: 0, ..Default::default() };
+            s.pass(&[(clear, [1.0, 0.0, 1.0, 1.0])], None, None, (256, 256), 1, 1);
+            s.end_pass();
+            s.barrier();
+            s.download(t.handle, 0, 0, [0; 3], [256, 256, 1], w.handle, (k * 4 * PAGE) as u64, 1024, 4 * PAGE as u64);
+        }
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), errors_before, "drawing into the targets made GPU errors");
+        assert!(bytes(out)[..12 * PAGE].as_chunks::<4>().0.iter().all(|p| *p == [0xff, 0, 0xff, 0xff]), "every target reads what was drawn");
+        // The placed one's texels are in the title's memory under it, and
+        // nowhere else in the section; the one made apart left its memory alone.
+        let changed = |range: std::ops::Range<usize>| bytes(base)[range].iter().filter(|&&x| x != 0xa5).count();
+        let under = at - base..at - base + title;
+        assert!(changed(under.clone()) >= 256 * 256 * 4, "the title's memory holds the target: {}", changed(under.clone()));
+        assert_eq!(changed(0..under.start) + changed(under.end..PAGES * PAGE), 0, "nothing outside what the title gave it changed");
+        if !apart.placed {
+            assert!(bytes(plain).iter().all(|&x| x == 0xa5), "a target made apart leaves the title's memory alone");
+        }
+
+        m.release(w.handle);
+        drop((placed, short, apart));
+        super::super::memory::unwrap(base, PAGES * PAGE);
+        super::super::memory::unwrap(plain, PAGES * PAGE);
+        let handle = section.slice(0).0;
+        drop(section);
+        assert!(!in_section(handle), "a released section takes no more targets");
+        // SAFETY: ours, no longer used.
+        unsafe {
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+            VirtualFree(plain as *mut _, 0, MEM_RELEASE);
+            VirtualFree(out as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// `MACBOX_METAL_EVICT_CLOCK`: a texture ages by the time since the frame
+    /// of its last use was presented, never by less than the frames since.
+    #[test]
+    fn eviction_ages_by_the_clock_when_frames_come_slowly() {
+        // Without the clock: presented frames alone.
+        assert_eq!(evict_age(100, 40, None), 60);
+        assert_eq!(evict_age(40, 100, None), 0, "used in a later frame");
+        // A frame a second: 5 frames since, 5 s since: 151 ticks of 33 ms.
+        assert_eq!(evict_age(105, 100, Some(5_000)), 151);
+        // 60 frames a second: the frames count, not the fewer ticks.
+        assert_eq!(evict_age(160, 100, Some(1_000)), 60);
+
+        let presents: Vec<AtomicU64> = (0..8).map(|_| AtomicU64::new(u64::MAX)).collect();
+        assert_eq!(clock_since(&presents, 3, 500), None, "no present noted");
+        clock_note(&presents, 3, 500);
+        clock_note(&presents, 4, 1_700);
+        assert_eq!(clock_since(&presents, 3, 2_700), Some(2_200));
+        assert_eq!(clock_since(&presents, 4, 2_700), Some(1_000));
+        // Frame 11 takes frame 3's place: frame 3's time is no longer known,
+        // and its age falls back to the frames since.
+        clock_note(&presents, 11, 9_000);
+        assert_eq!(clock_since(&presents, 3, 9_500), None);
+        assert_eq!(clock_since(&presents, 11, 9_500), Some(500));
+        assert_eq!(evict_age(11, 3, clock_since(&presents, 3, 9_500)), 8);
+        // The millisecond count wraps at 32 bits; the difference does not.
+        clock_note(&presents, 5, u64::from(u32::MAX) - 10);
+        assert_eq!(clock_since(&presents, 5, u64::from(u32::MAX) + 90), Some(100));
+        // Two seconds at a frame a second make the 60 frames of the cache's
+        // short age, where the frames alone would take a minute.
+        clock_note(&presents, 6, 10_000);
+        assert!(evict_age(8, 6, clock_since(&presents, 6, 12_000)) >= 60);
+        assert!(evict_age(8, 6, None) < 60);
+    }
 
     #[test]
     fn the_sampled_checksum_sees_a_changed_sample_and_is_never_zero() {
@@ -2671,5 +3522,17 @@ mod tests {
         drop(tex);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
+    }
+
+    /// Copies of the same memory: what they hold beyond the largest of each
+    /// start, and the part that is the same shape in another format.
+    #[test]
+    fn copies_of_the_same_memory_are_counted_beyond_the_largest() {
+        const M: u64 = 1 << 20;
+        let a = (2, 256, 256, 1, 9);
+        let b = (2, 128, 128, 1, 8);
+        let mut live = vec![(0x1000, 4 * M, a), (0x1000, 4 * M, a), (0x1000, M, b), (0x9000, 8 * M, a), (0x20000, 2 * M, b)];
+        assert_eq!(dup_text(&mut live), "tex_dup=1(5M same=4M)");
+        assert_eq!(dup_text(&mut []), "tex_dup=0(0M same=0M)");
     }
 }

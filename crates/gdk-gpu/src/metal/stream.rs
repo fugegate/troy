@@ -73,7 +73,26 @@ pub(crate) enum Kind {
     /// depth, motion vectors, and an optional crisp UI overlay.
     #[cfg(test)]
     MetalfxInterpolate = 31,
+    /// The host address of a word the library writes, once the command
+    /// buffer has run, the GPU time at this point on its host clock
+    /// (`crate::gpu_time`).
+    Timestamp = 30,
+    /// A sparse texture's subresource gives its memory back once this
+    /// stream's command buffer has run ([`Stream::sparse_unmap`]).
+    SparseUnmap = 33,
+    /// An occlusion query on the library's visibility buffer
+    /// ([`Stream::query`]): operation (0 begin, 1 end, 2 resolve), slot,
+    /// mode (bit 0: binary; bit 8: zero the slot first), destination buffer,
+    /// destination offset (resolve only).
+    Query = 34,
 }
+
+/// [`Stream::query`] operations (`metal-bridge.sh::K_QUERY`).
+pub(crate) const QUERY_BEGIN: u64 = 0;
+pub(crate) const QUERY_END: u64 = 1;
+pub(crate) const QUERY_RESOLVE: u64 = 2;
+/// Visibility slots in the library's buffer (8 bytes each); reused round robin.
+pub(crate) const QUERY_SLOTS: u32 = 16384;
 
 /// Parameters for [`Stream::metalfx_interpolate`].
 #[cfg(test)]
@@ -224,7 +243,19 @@ impl Stream {
     /// Header flag on `Kind::Barrier`: texture-only barrier that cannot
     /// synchronize indirect argument buffers (`metal-bridge.sh::K_BARRIER_NO_IND`).
     pub(crate) const BARRIER_NO_INDIRECT_BIT: u64 = 1u64 << 32;
+    #[cfg(test)]
     pub(crate) const BARRIER_NO_INDIRECT_WORD: u64 = Self::BARRIER_WORD | Self::BARRIER_NO_INDIRECT_BIT;
+    /// Header flag on `Kind::Barrier`: no hazard the barrier orders involves a
+    /// compute dispatch (`metal-bridge.sh::K_BARRIER_NO_COMPUTE`; used only
+    /// with `MACBOX_METAL_LEAN_COMPUTE_BARRIERS=1`).
+    pub(crate) const BARRIER_NO_COMPUTE_BIT: u64 = 1u64 << 33;
+    /// Header flag on `Kind::Barrier`: no hazard the barrier orders involves a
+    /// vertex, mesh or object stage of a later render pass
+    /// (`metal-bridge.sh::K_BARRIER_NO_PREFRAG`; set only with
+    /// `MACBOX_METAL_PREFRAG_OVERLAP=1`).
+    pub(crate) const BARRIER_NO_PREFRAG_BIT: u64 = 1u64 << 34;
+    /// Every flag a barrier word may carry; each one only ever weakens it.
+    const BARRIER_FLAGS: u64 = Self::BARRIER_NO_INDIRECT_BIT | Self::BARRIER_NO_COMPUTE_BIT | Self::BARRIER_NO_PREFRAG_BIT;
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.last_barrier = matches!(kind, Kind::Barrier);
@@ -280,24 +311,36 @@ impl Stream {
     }
 
     pub(crate) fn barrier(&mut self) {
-        if !self.last_barrier {
-            self.push(Kind::Barrier, &[]);
-        } else if let Some(last) = self.words.last_mut() {
-            // Upgrade a preceding texture-only barrier to a full barrier.
-            *last &= !Self::BARRIER_NO_INDIRECT_BIT;
-        }
+        self.barrier_with(0);
     }
 
     /// Texture-only memory barrier: executes identically to [`Stream::barrier`]
     /// at its stream position, while signalling to the Metal encoder that
     /// indirect argument buffers are unaffected so clamp batches may span it.
+    #[cfg(test)]
     pub(crate) fn barrier_no_indirect(&mut self) {
+        self.barrier_with(Self::BARRIER_NO_INDIRECT_BIT);
+    }
+
+    /// A barrier carrying `flags` (of [`Stream::BARRIER_FLAGS`]). Right after
+    /// another barrier the two merge into one word that keeps only the flags
+    /// both carry, so a merged barrier is as strong as either.
+    pub(crate) fn barrier_with(&mut self, flags: u64) {
+        let flags = flags & Self::BARRIER_FLAGS;
         if !self.last_barrier {
             self.last_barrier = true;
             self.last_op = self.words.len() + 1;
-            self.words.push(Self::BARRIER_NO_INDIRECT_WORD);
+            self.words.push(Self::BARRIER_WORD | flags);
             self.commands += 1;
+        } else if let Some(last) = self.words.last_mut() {
+            *last &= !(Self::BARRIER_FLAGS & !flags);
         }
+    }
+
+    /// A GPU timestamp into the word at host address `slot` (`Kind::Timestamp`);
+    /// never inside a render pass.
+    pub(crate) fn timestamp(&mut self, slot: u64) {
+        self.push(Kind::Timestamp, &[slot]);
     }
 
     pub(crate) fn copy(&mut self, from: (Handle, u64), to: (Handle, u64), bytes: u64) {
@@ -511,7 +554,8 @@ impl Stream {
         size: (u32, u32),
         samples: u32,
         layers: u32,
-    ) {
+    ) -> usize {
+        let at = self.words.len();
         let mut o = [0u64; 52];
         for (i, (a, c)) in colors.iter().take(8).enumerate() {
             o[5 * i..5 * i + 5].copy_from_slice(&[a.texture, a.place(), a.actions(), pair(c[0], c[1]), pair(c[2], c[3])]);
@@ -524,10 +568,29 @@ impl Stream {
         }
         o[48..52].copy_from_slice(&[u64::from(size.0), u64::from(size.1), u64::from(samples), u64::from(layers)]);
         self.push(Kind::Pass, &o);
+        at
+    }
+
+    /// Makes the store action in a pass's actions word at `word` (from
+    /// [`Stream::pass`]'s header index) "none" (`MTLStoreActionDontCare`).
+    pub(crate) fn set_store_none(&mut self, word: usize) {
+        if let Some(w) = self.words.get_mut(word) {
+            *w = (*w & !0xff00) | 1 << 8;
+        }
     }
 
     pub(crate) fn end_pass(&mut self) {
         self.push(Kind::EndPass, &[]);
+    }
+
+    /// Occlusion query `op` ([`QUERY_BEGIN`], [`QUERY_END`] or
+    /// [`QUERY_RESOLVE`]) on visibility slot `slot`: begin counts the samples
+    /// that pass in the open render pass into it (binary: any passed),
+    /// zeroing it first when `fresh`; end stops counting; resolve copies its
+    /// 8 bytes to `to` once the passes before have run.
+    pub(crate) fn query(&mut self, op: u64, slot: u32, binary: bool, fresh: bool, to: (Handle, u64)) {
+        let mode = u64::from(binary) | (u64::from(fresh) << 8);
+        self.push(Kind::Query, &[op, u64::from(slot), mode, to.0, to.1]);
     }
 
     pub(crate) fn render_pipeline(&mut self, pipeline: Handle, depth_stencil: Handle) {
@@ -730,6 +793,13 @@ impl Stream {
             Kind::Upload,
             &[buffer, offset, row, image, texture, u64::from(level), u64::from(slice), o[0], o[1], o[2], n[0], n[1], n[2]],
         );
+    }
+
+    /// `texture`'s `level` and `slice`, which this stream fills with
+    /// zeros, gives its tiles back once the stream has run (sparse textures
+    /// only; unmapped tiles read zero, so nothing reads differently).
+    pub(crate) fn sparse_unmap(&mut self, texture: Handle, level: u32, slice: u32) {
+        self.push(Kind::SparseUnmap, &[texture, u64::from(level), u64::from(slice)]);
     }
 
     /// Copies `size` texels of `texture`'s level and slice at `origin` into
@@ -983,5 +1053,38 @@ mod tests {
         s.fill(7, 0, 16, 0);
         s.barrier_no_indirect();
         assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_NO_INDIRECT_WORD));
+    }
+
+    #[test]
+    fn query_words_carry_operation_slot_mode_and_destination() {
+        let mut s = Stream::default();
+        s.query(QUERY_BEGIN, 7, true, true, (0, 0));
+        s.query(QUERY_END, 0, false, false, (0, 0));
+        s.query(QUERY_RESOLVE, 7, false, false, (0x55, 24));
+        let h = Kind::Query as u64 | 6 << 16;
+        assert_eq!(
+            s.words(),
+            &[h, QUERY_BEGIN, 7, 0x101, 0, 0, h, QUERY_END, 0, 0, 0, 0, h, QUERY_RESOLVE, 7, 0, 0x55, 24]
+        );
+    }
+
+    #[test]
+    fn merged_barriers_keep_only_the_flags_both_carry() {
+        let nc = Stream::BARRIER_NO_COMPUTE_BIT;
+        let ni = Stream::BARRIER_NO_INDIRECT_BIT;
+        let mut s = Stream::default();
+        s.barrier_with(nc | ni);
+        assert_eq!(s.words(), &[Stream::BARRIER_WORD | nc | ni]);
+        s.barrier_with(nc);
+        assert_eq!(s.words(), &[Stream::BARRIER_WORD | nc]);
+        s.barrier_no_indirect();
+        assert_eq!(s.words(), &[Stream::BARRIER_WORD]);
+        s.barrier_with(nc | ni);
+        assert_eq!(s.words(), &[Stream::BARRIER_WORD]);
+        s.fill(7, 0, 16, 0);
+        s.barrier_with(nc | 1 << 40);
+        assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_WORD | nc));
+        s.barrier();
+        assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_WORD));
     }
 }

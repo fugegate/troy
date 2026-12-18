@@ -334,6 +334,15 @@ pub(crate) struct Header {
     pub(crate) depth: usize,
     pub(crate) stack_kb: usize,
     pub(crate) idle_every: u32,
+    /// Threads long in a wait: how often they are looked at (rounds; 0:
+    /// not again), and how many there are now.
+    pub(crate) asleep_every: u32,
+    pub(crate) asleep: usize,
+    /// Rounds left out because a debugger was attached.
+    pub(crate) debugged_rounds: u64,
+    /// The look the guard ended: the thread, the milliseconds it was held
+    /// and the limit.
+    pub(crate) stuck: Option<(u32, f64, f64)>,
     /// Frames presented in the window.
     pub(crate) frames: u64,
     /// Rounds by the number of sampled threads running in them (the last
@@ -464,7 +473,7 @@ pub(crate) fn render(
     );
     let _ = writeln!(
         out,
-        "threads: {} watched of {} seen (MACBOX_PROFILE_THREADS={}); a thread waiting in its last 4 samples is looked at every {} rounds; up to {} frames from {} KiB of stack",
+        "threads: {} watched of {} seen (MACBOX_PROFILE_THREADS={}); a thread waiting in its last 4 samples is looked at every {} rounds, in its last 64 {} ({} such now); up to {} frames from {} KiB of stack",
         h.threads_watched,
         h.threads_seen,
         if h.filter.is_empty() {
@@ -473,9 +482,29 @@ pub(crate) fn render(
             &h.filter
         },
         h.idle_every,
+        match h.asleep_every {
+            0 => "not again".to_string(),
+            n => format!("every {n} rounds"),
+        },
+        h.asleep,
         h.depth,
         h.stack_kb
     );
+    if let Some((id, held_ms, limit_ms)) = h.stuck {
+        let _ = writeln!(
+            out,
+            "STUCK: a look held thread {id} for {held_ms:.0} ms (MACBOX_PROFILE_HOLD_MS={limit_ms}): the guard let the \
+             thread go and the sampler stopped. Its samples up to then stand."
+        );
+    }
+    if h.debugged_rounds > 0 {
+        let _ = writeln!(
+            out,
+            "debugger: {} rounds left out while one was attached (a look at a thread whose exception waits for \
+             the debugger ends that thread)",
+            h.debugged_rounds
+        );
+    }
     if !h.lost.is_empty() {
         let ids: Vec<String> = h.lost.iter().map(u32::to_string).collect();
         let _ = writeln!(
@@ -1094,6 +1123,8 @@ mod tests {
             depth: 8,
             stack_kb: 16,
             idle_every: 8,
+            asleep_every: 1000,
+            asleep: 3,
             ..Header::default()
         };
         let threads = [ThreadView {
@@ -1153,6 +1184,24 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("LOST"), "{text}");
+        assert!(!text.contains("STUCK") && !text.contains("debugger:"), "{text}");
+        assert!(
+            text.contains("is looked at every 8 rounds, in its last 64 every 1000 rounds (3 such now)"),
+            "{text}"
+        );
+        let guarded = Header {
+            asleep_every: 0,
+            debugged_rounds: 12,
+            stuck: Some((284, 131.4, 100.0)),
+            ..header.clone()
+        };
+        let text = render(&guarded, &m, &all, &threads, &marks, &|at| m.place(at));
+        assert!(text.contains("in its last 64 not again (3 such now)"), "{text}");
+        assert!(
+            text.contains("STUCK: a look held thread 284 for 131 ms (MACBOX_PROFILE_HOLD_MS=100)"),
+            "{text}"
+        );
+        assert!(text.contains("debugger: 12 rounds left out"), "{text}");
         // The waits are not running time.
         assert!(!text.contains("ntdll.dll+0x1014\n"), "{text}");
     }

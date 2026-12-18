@@ -202,6 +202,10 @@ struct Owners {
     /// reused immediately).
     ids: Vec<Option<Named>>,
     free: std::collections::VecDeque<u32>,
+    /// Per id: whether it is free now. `free` may keep stale copies of ids
+    /// [`added`] took out of turn (`MACBOX_METAL_PAGE_IDS=near`); this says
+    /// which copies count.
+    free_now: Vec<bool>,
     tables: Vec<Weak<Table>>,
 }
 
@@ -235,6 +239,7 @@ static OWNERS: Mutex<Owners> = Mutex::new(Owners {
     named: std::collections::BTreeSet::new(),
     ids: Vec::new(),
     free: std::collections::VecDeque::new(),
+    free_now: Vec::new(),
     tables: Vec::new(),
 });
 
@@ -264,6 +269,76 @@ fn pages(va: u64, len: u64) -> impl Iterator<Item = (u64, u32)> {
 impl Owners {
     fn live(&self) -> impl Iterator<Item = Arc<Table>> + '_ {
         self.tables.iter().filter_map(Weak::upgrade)
+    }
+
+    /// The oldest free id (FIFO, so a freshly freed id is not reused at
+    /// once), else a fresh one, else none.
+    fn take_oldest(&mut self) -> Option<u32> {
+        while let Some(id) = self.free.pop_front() {
+            if self.free_now.get(id as usize).copied().unwrap_or(false) {
+                self.free_now[id as usize] = false;
+                return Some(id);
+            }
+        }
+        self.take_fresh()
+    }
+
+    /// An id never given before, if any are left.
+    fn take_fresh(&mut self) -> Option<u32> {
+        if (self.ids.len() as u32) < IDS {
+            self.ids.push(None);
+            self.free_now.push(false);
+            Some(self.ids.len() as u32 - 1)
+        } else {
+            None
+        }
+    }
+
+    /// Id `id` if it is free (it stays in `free` as a stale copy) or the
+    /// next fresh one.
+    fn take_this(&mut self, id: u32) -> Option<u32> {
+        if self.free_now.get(id as usize).copied().unwrap_or(false) {
+            self.free_now[id as usize] = false;
+            return Some(id);
+        }
+        if id as usize == self.ids.len() {
+            return self.take_fresh();
+        }
+        None
+    }
+
+    /// The id of the wrap holding page `page`, without making its block.
+    fn owner_id_at(&self, page: u64) -> Option<u32> {
+        let block = *self.level1.get((page >> 12) as usize)? as usize;
+        if block == 0 {
+            return None;
+        }
+        let word = self.blocks.get(block - 1)?.owner[page as usize & (BLOCK - 1)];
+        (word != 0).then(|| (word & 0xffff_ffff) as u32 - 1)
+    }
+
+    /// An id for a wrap of `len` bytes at `va`. By default the oldest free
+    /// one. With `MACBOX_METAL_PAGE_IDS=near`, the id after the one of the
+    /// wrap ending where this starts, or before the one of the wrap starting
+    /// where this ends, if free; else a fresh id; else the oldest free.
+    fn id_for(&mut self, va: u64, len: u64) -> Option<u32> {
+        if !near_ids() {
+            return self.take_oldest();
+        }
+        let below = (va >= 1 << PAGE_SHIFT && va < TOP).then(|| self.owner_id_at((va >> PAGE_SHIFT) - 1)).flatten();
+        let end = va.saturating_add(len);
+        let above = (end < TOP && end.is_multiple_of(1 << PAGE_SHIFT)).then(|| self.owner_id_at(end >> PAGE_SHIFT)).flatten();
+        let pick = near_pick(below, above, |id| self.take_this(id).is_some());
+        if let Some(id) = pick {
+            NEAR_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            return Some(id);
+        }
+        if let Some(id) = self.take_fresh() {
+            NEAR_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            return Some(id);
+        }
+        NEAR_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        self.take_oldest()
     }
 
     /// Page `page`'s entry (block × BLOCK + page in block), its block made
@@ -401,19 +476,111 @@ pub(crate) fn name_holding(address: u64, len: u64) {
     }
 }
 
+/// mac: `MACBOX_METAL_PAGE_IDS=near` (default off: the oldest free id, as
+/// before). Shaders that read title memory through the page table read,
+/// per 64 KiB page, the table's entry, then the pair of the wrap holding
+/// the page in the view heap twin (`first + 2 id`, 48 bytes), then the
+/// memory. Physical-page views are a wrap each, and ids are reused oldest
+/// first, so after streaming has run a while the pairs of one buffer's
+/// pages lie anywhere in the twin's 12 MiB of pairs: a GPU page (and TLB
+/// entry) per pair. With this, a wrap takes the id next to its neighbour's
+/// where that is free, so a buffer's pairs share GPU pages. Which id a wrap
+/// has changes nothing a shader reads: exact.
+pub(crate) fn near_ids() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = near_ids_for(std::env::var("MACBOX_METAL_PAGE_IDS").ok().as_deref());
+        if on {
+            tracing::info!("MACBOX_METAL_PAGE_IDS=near: page-table wraps take the id next to their neighbour's (pairs side by side)");
+        }
+        on
+    })
+}
+
+/// [`near_ids`] for a value of `MACBOX_METAL_PAGE_IDS`.
+fn near_ids_for(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("near"))
+}
+
+/// With [`near_ids`]: ids given next to a neighbour's, fresh, oldest free.
+static NEAR_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The id next to a neighbour's that `take` accepts: after the one of the
+/// wrap below, else before the one of the wrap above.
+fn near_pick(below: Option<u32>, above: Option<u32>, mut take: impl FnMut(u32) -> bool) -> Option<u32> {
+    let after = below.and_then(|b| b.checked_add(1)).filter(|&id| id < IDS);
+    let before = above.and_then(|a| a.checked_sub(1));
+    [after, before].into_iter().flatten().find(|&id| take(id))
+}
+
+/// The twin's 16 KiB page holding the pair of id `id` (pairs start at
+/// entry `first`, 24 bytes an entry).
+fn twin_page(first: u32, id: u32) -> u64 {
+    (u64::from(first) + 2 * u64::from(id)) * 24 >> 14
+}
+
+/// Diagnostics (`MACBOX_METAL_PROGRAM_BINDS`): the 64 KiB pages of
+/// `[va, va + len)` the tables name, the distinct wraps holding them, and
+/// the distinct 16 KiB twin pages their pairs are in.
+pub(crate) fn pair_spread(va: u64, len: u64) -> (u32, u32, u32) {
+    let o = owners();
+    let first = o.live().next().map_or(0, |t| t.first);
+    let (mut named, mut ids, mut twins) = (0u32, std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    for (page, _) in pages(va, len.min(256 << 20)) {
+        if let Some(id) = o.owner_id_at(page) {
+            named += 1;
+            ids.insert(id);
+            twins.insert(twin_page(first, id));
+        }
+    }
+    (named, ids.len() as u32, twins.len() as u32)
+}
+
+/// Diagnostics (`MACBOX_METAL_STATS`): neighbouring title pages held by
+/// different wraps, and how many of those have their pairs in one 16 KiB
+/// twin page; with [`near_ids`], its counts. At most every 20 s (it walks
+/// every table entry under the lock), else the last.
+pub(crate) fn locality_text() -> String {
+    static LAST: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, text)) = last.as_ref()
+        && at.elapsed().as_secs() < 20
+    {
+        return text.clone();
+    }
+    let o = owners();
+    let first = o.live().next().map_or(0, |t| t.first);
+    let (mut seams, mut near) = (0u64, 0u64);
+    for b in &o.blocks {
+        let mut prev = 0u64;
+        for &word in b.owner.iter() {
+            if word != 0 && prev != 0 && (word & 0xffff_ffff) != (prev & 0xffff_ffff) {
+                seams += 1;
+                let (a, c) = ((prev & 0xffff_ffff) as u32 - 1, (word & 0xffff_ffff) as u32 - 1);
+                if twin_page(first, a) == twin_page(first, c) {
+                    near += 1;
+                }
+            }
+            prev = word;
+        }
+    }
+    let live = o.ids.iter().filter(|n| n.is_some()).count();
+    drop(o);
+    let c = |i: usize| NEAR_COUNTS[i].load(Ordering::Relaxed);
+    let text = format!(
+        "page_ids=(live={live} seams={seams} pair_page_shared={near}{})",
+        if near_ids() { format!(" near={} fresh={} oldest={}", c(0), c(1), c(2)) } else { String::new() }
+    );
+    *last = Some((std::time::Instant::now(), text.clone()));
+    text
+}
+
 /// A wrap of `len` bytes of title memory at `va`, GPU address `gpu`: its
 /// id (none: past [`IDS`]); it takes the pages it holds more of than their
 /// owners.
 pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
     let mut o = owners();
-    let id = match o.free.pop_front() {
-        Some(id) => id,
-        None if (o.ids.len() as u32) < IDS => {
-            o.ids.push(None);
-            o.ids.len() as u32 - 1
-        }
-        None => return None,
-    };
+    let id = o.id_for(va, len)?;
     o.ids[id as usize] = Some(Named { va, gpu, len, exposed: false });
     for t in o.live() {
         t.pair(id, gpu, len);
@@ -459,14 +626,7 @@ pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Optio
 /// ownership of the constituent 64 KiB pages.
 pub(crate) fn add_pair(gpu: u64, len: u64) -> Option<u32> {
     let mut o = owners();
-    let id = match o.free.pop_front() {
-        Some(id) => id,
-        None if (o.ids.len() as u32) < IDS => {
-            o.ids.push(None);
-            o.ids.len() as u32 - 1
-        }
-        None => return None,
-    };
+    let id = o.take_oldest()?;
     o.ids[id as usize] = Some(Named { va: 0, gpu, len, exposed: true });
     for t in o.live() {
         t.pair(id, gpu, len);
@@ -495,7 +655,14 @@ pub(crate) fn free_ids(ids: &[u32]) {
         return;
     }
     let mut o = owners();
-    o.free.extend(ids.iter().copied());
+    for &id in ids {
+        if let Some(f) = o.free_now.get_mut(id as usize)
+            && !*f
+        {
+            *f = true;
+            o.free.push_back(id);
+        }
+    }
 }
 
 /// A page table for a view heap twin whose entries are at `entries`, with
@@ -543,7 +710,18 @@ static BITMAP_BUF: OnceLock<Option<Ours>> = OnceLock::new();
 /// memory space): drained via [`drain_bitmap`] so tracked textures and heaps
 /// over GPU-written title memory see the changes.
 pub(crate) fn bitmap() -> Option<u64> {
-    BITMAP_BUF.get_or_init(|| Ours::new(BITMAP_BYTES)).as_ref().map(|b| b.gpu)
+    BITMAP_BUF
+        .get_or_init(|| {
+            let b = Ours::new(BITMAP_BYTES);
+            // Its words past every page's bit hold shader replacement check
+            // builds' counts (`crate::shader_replace::CHECK_BYTE`).
+            if let Some(b) = &b {
+                crate::shader_replace::check_area(b.at, BITMAP_BYTES);
+            }
+            b
+        })
+        .as_ref()
+        .map(|b| b.gpu)
 }
 
 /// Highest completed Metal submission serial already drained from [`BITMAP_BUF`].
@@ -698,6 +876,57 @@ mod tests {
         assert!(!named(0x77_5002_0000));
         buffer_released(0x77_5000_8000, 0x1_0000);
         assert!(!named(0x77_5000_0000) && !named(0x77_5001_0000), "unnamed once released");
+    }
+
+    #[test]
+    fn page_ids_near_is_off_unless_asked() {
+        assert!(!near_ids_for(None));
+        assert!(!near_ids_for(Some("")));
+        assert!(!near_ids_for(Some("1")));
+        assert!(near_ids_for(Some("near")));
+        assert!(near_ids_for(Some(" NEAR ")));
+    }
+
+    #[test]
+    fn a_wrap_takes_the_id_after_the_one_below_else_before_the_one_above() {
+        let free = |set: &'static [u32]| move |id: u32| set.contains(&id);
+        assert_eq!(near_pick(Some(7), Some(20), free(&[8, 19])), Some(8));
+        assert_eq!(near_pick(Some(7), Some(20), free(&[19])), Some(19));
+        assert_eq!(near_pick(Some(7), None, free(&[9])), None);
+        assert_eq!(near_pick(None, Some(0), free(&[0])), None, "no id before 0");
+        assert_eq!(near_pick(Some(IDS - 1), None, |_| true), None, "no id past the last");
+    }
+
+    #[test]
+    fn pairs_share_a_twin_page_when_their_ids_are_close() {
+        assert_eq!(twin_page(0, 0), twin_page(0, 300));
+        assert_ne!(twin_page(0, 0), twin_page(0, 400), "48 bytes a pair: 341 pairs a 16 KiB page");
+    }
+
+    #[test]
+    fn oldest_ids_come_first_and_stale_copies_are_skipped() {
+        let mut o = Owners {
+            level1: vec![0; LEVEL1],
+            blocks: Vec::new(),
+            windows: std::collections::BTreeSet::new(),
+            named: std::collections::BTreeSet::new(),
+            ids: Vec::new(),
+            free: std::collections::VecDeque::new(),
+            free_now: Vec::new(),
+            tables: Vec::new(),
+        };
+        let fresh: Vec<u32> = (0..4).map(|_| o.take_oldest().expect("fresh")).collect();
+        assert_eq!(fresh, [0, 1, 2, 3]);
+        for id in [2, 0, 1] {
+            o.free_now[id as usize] = true;
+            o.free.push_back(id);
+        }
+        assert_eq!(o.take_this(0), Some(0), "taken out of turn");
+        assert_eq!(o.take_this(0), None, "not twice");
+        assert_eq!(o.take_this(4), Some(4), "the next fresh one");
+        assert_eq!(o.take_oldest(), Some(2));
+        assert_eq!(o.take_oldest(), Some(1), "the stale copy of 0 is skipped");
+        assert_eq!(o.take_oldest(), Some(5), "then fresh");
     }
 
     #[test]

@@ -260,3 +260,57 @@ pub(crate) fn once_per_lane(p: &Program) -> Vec<bool> {
         })
         .collect()
 }
+
+/// Mac (`clean::FENCES`; after the community fork's 76fe144): the
+/// `s_barrier` and `s_waitcnt_vscnt` instructions (block, instruction) that
+/// need the UAV fence of `dx.op.barrier` (bit 2) in a program that writes
+/// UAVs. The fence makes the UAV writes made before it seen by the memory
+/// accesses after it. Every lane of a group runs this one program, so a
+/// barrier that no UAV write (a store or an atomic through an image, a
+/// buffer or an address) comes before on any path, or that no memory
+/// access follows on any path, has nothing to make seen: a group barrier
+/// there still syncs the group and fences its shared memory, and a wait
+/// there is nothing. `device_sync`: the program synchronizes with other
+/// groups through device memory, and every one of them fences.
+pub(super) fn uav_fence_sites(p: &Program, device_sync: bool) -> Set<(usize, usize)> {
+    let is_sync = |inst: &Inst| {
+        matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier"
+            || matches!(inst.fields, Fields::Sop { .. }) && inst.name() == "s_waitcnt_vscnt"
+    };
+    let is_write = |inst: &Inst| {
+        matches!(inst.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. })
+            && (inst.name().contains("store") || inst.name().contains("atomic"))
+    };
+    let is_access = |inst: &Inst| {
+        matches!(inst.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Smem { .. })
+    };
+    let n = p.blocks.len();
+    // Whether a write may have run before each block, and an access may
+    // run after it: to a fixed point over the edges, loops included.
+    let wrote: Vec<bool> = p.blocks.iter().map(|b| b.insts.iter().any(is_write)).collect();
+    let accesses: Vec<bool> = p.blocks.iter().map(|b| b.insts.iter().any(is_access)).collect();
+    let (mut written_in, mut access_out) = (vec![false; n], vec![false; n]);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            let before = p.blocks[b].preds.iter().any(|&q| written_in[q] || wrote[q]);
+            let after = p.blocks[b].exit.successors().into_iter().any(|s| access_out[s] || accesses[s]);
+            changed |= before && !written_in[b] || after && !access_out[b];
+            written_in[b] |= before;
+            access_out[b] |= after;
+        }
+    }
+    let mut sites = Set::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        let mut written = written_in[b];
+        for (i, inst) in block.insts.iter().enumerate() {
+            let follows = || access_out[b] || block.insts[i + 1..].iter().any(is_access);
+            if is_sync(inst) && (device_sync || written && follows()) {
+                sites.insert((b, i));
+            }
+            written |= is_write(inst);
+        }
+    }
+    sites
+}

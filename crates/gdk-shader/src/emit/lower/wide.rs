@@ -60,4 +60,45 @@ impl Lower<'_> {
         }
         out
     }
+
+    /// Whether the dwords of one console load from title memory are read
+    /// four a call ([`Self::wide_memory_dwords`]): with [`Mac::wide_loads`]
+    /// and `clean::WIDE_MEMORY`, which has to be asked for by name.
+    pub(super) fn wide_memory(&self) -> bool {
+        self.x.mac.wide_loads && self.s.clean & crate::emit::clean::WIDE_MEMORY != 0
+    }
+
+    /// [`Self::wide_dwords`] for title memory (after the community fork's
+    /// d2d0cc5): `addr` is the offset [`Lower::memory`] gave, the access's
+    /// address less its host copy's start, so its dwords do not wrap at
+    /// 2^32 in a copy that holds them, and the BVH's node fetch already
+    /// reads such views four dwords a call (`bvh::raw_dwords`). What is
+    /// not exact by construction: a load whose bytes reach past its host
+    /// copy's end reads 0 for the dwords past it a call a dword; a call
+    /// for four does only if the host answers it dword by dword, as its
+    /// pool views were measured to ([`Mac::wide_loads`]) and its heap views
+    /// were not. With [`Mac::cross_page_reads`] those dwords are read
+    /// through the next page's copy either way ([`Lower::tail_load`]).
+    pub(super) fn wide_memory_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mut out = Vec::with_capacity(count as usize);
+        for first in (0..count).step_by(4) {
+            let n = (count - first).min(4);
+            let a = match first {
+                0 => addr,
+                _ => {
+                    let off = self.s.m.i32(4 * first);
+                    self.s.m.bin(c, Bin::Add, addr, off)
+                }
+            };
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let r = self.raw_buffer_load(c, &[h, a, u, mask, al]);
+            for k in 0..n {
+                let x = self.s.m.extract(c, r, k);
+                out.push(self.as_int(x));
+            }
+        }
+        out
+    }
 }

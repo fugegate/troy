@@ -20,9 +20,14 @@ pub mod fidelityfx;
 #[cfg(windows)]
 pub mod files;
 pub mod gameinput;
+// Used by `dstorage`, which is Windows only; its tests run on every host.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod inflate;
 pub mod kernel;
 #[cfg(windows)]
 pub mod lifecycle;
+#[cfg(windows)]
+mod memory_queries;
 #[cfg(windows)]
 pub mod media;
 #[cfg(windows)]
@@ -31,6 +36,7 @@ pub mod read_stats;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+pub mod wait_audit;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -82,10 +88,16 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     all.push(xmem::virtual_free_module());
     #[cfg(windows)]
+    all.push(memory_queries::module());
+    #[cfg(windows)]
     all.push(xsystem::module());
     #[cfg(windows)]
     if fidelityfx::serving() {
         all.push(fidelityfx::module());
+    }
+    // `MACBOX_WAIT_AUDIT` only: without it the waits bind to the host.
+    if wait_audit::serving() {
+        all.push(wait_audit::module());
     }
     all
 }

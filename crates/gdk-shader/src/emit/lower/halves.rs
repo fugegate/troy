@@ -657,7 +657,7 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                 {
                     let vector = |op: &Operand| match *op {
                         Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
-                            inst.read(Reg::V(reg + k))
+                            inst.read(Reg::V(reg + u16::from(k)))
                                 .is_some_and(|v| known(&next, &v))
                         }),
                         _ => true,
@@ -745,7 +745,7 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                         } else {
                             dwords > 0
                                 && (0..dwords).all(|k| {
-                                    inst.read(Reg::V(reg.wrapping_add(k)))
+                                    inst.read(Reg::V(reg.wrapping_add(k.into())))
                                         .is_some_and(|x| known(&next, &x))
                                 })
                         }

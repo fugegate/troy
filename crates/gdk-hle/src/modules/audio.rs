@@ -31,6 +31,8 @@ use crate::{HleModule, hle_export};
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod capture;
+#[cfg(windows)]
+pub mod mute;
 
 // The APU heap.
 
@@ -1672,5 +1674,92 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    /// Titles mix through the host's spatial audio stream, and Windows never
+    /// fails an update for want of room in the endpoint buffer: titles take
+    /// such an error for a lost device and rebuild the stream, leaving the
+    /// old one running. Our Wine's stream waits for room (or drops the
+    /// update) instead, so updates sent faster than the device drains all
+    /// succeed. Wine only: on Windows an update before the event is not
+    /// defined. Skipped without an output device.
+    #[cfg(windows)]
+    #[test]
+    fn spatial_audio_updates_wait_for_room() {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Media::Audio::{
+            AudioCategory_GameEffects, AudioObjectType_FrontLeft, AudioObjectType_FrontRight,
+            IMMDeviceEnumerator, ISpatialAudioClient, ISpatialAudioObjectRenderStream,
+            MMDeviceEnumerator, SpatialAudioObjectRenderStreamActivationParams, eConsole, eRender,
+        };
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        };
+        use windows::Win32::System::Threading::CreateEventW;
+
+        if !crate::modules::xmem::on_wine() {
+            return;
+        }
+        // SAFETY: COM calls on interfaces this test owns; the activation
+        // parameters outlive the call that reads them.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let Ok(client) = CoCreateInstance::<_, IMMDeviceEnumerator>(
+                &MMDeviceEnumerator,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+            .and_then(|e| e.GetDefaultAudioEndpoint(eRender, eConsole))
+            .and_then(|d| d.Activate::<ISpatialAudioClient>(CLSCTX_INPROC_SERVER, None)) else {
+                eprintln!("no audio output device: skipped");
+                return;
+            };
+            let formats = client.GetSupportedAudioObjectFormatEnumerator().unwrap();
+            let format = formats.GetFormat(0).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            let params = SpatialAudioObjectRenderStreamActivationParams {
+                ObjectFormat: format,
+                StaticObjectTypeMask: AudioObjectType_FrontLeft | AudioObjectType_FrontRight,
+                Category: AudioCategory_GameEffects,
+                EventHandle: event,
+                ..Default::default()
+            };
+            /// A `PROPVARIANT` holding a blob (`VT_BLOB`).
+            #[repr(C)]
+            struct Blob {
+                vt: u16,
+                reserved: [u16; 3],
+                size: u32,
+                data: *const SpatialAudioObjectRenderStreamActivationParams,
+            }
+            let blob = Blob {
+                vt: 0x41,
+                reserved: [0; 3],
+                size: size_of_val(&params) as u32,
+                data: &params,
+            };
+            let stream: ISpatialAudioObjectRenderStream =
+                client.ActivateSpatialAudioStream((&raw const blob).cast()).unwrap();
+            let left = stream.ActivateSpatialAudioObject(AudioObjectType_FrontLeft).unwrap();
+            stream.Start().unwrap();
+            // The endpoint buffer holds three periods: without waiting for
+            // room the fourth update used to fail (AUDCLNT_E_BUFFER_TOO_LARGE).
+            for update in 0..8 {
+                let (mut dynamic, mut frames) = (0, 0);
+                let begun = stream.BeginUpdatingAudioObjects(&mut dynamic, &mut frames);
+                assert!(begun.is_ok(), "update {update}: {begun:?}");
+                assert!(frames > 0, "update {update}: no frames");
+                let (mut buffer, mut bytes) = (std::ptr::null_mut(), 0);
+                left.GetBuffer(&mut buffer, &mut bytes).unwrap();
+                assert!(
+                    !buffer.is_null() && bytes >= frames * 4,
+                    "update {update}: {bytes} bytes"
+                );
+                stream.EndUpdatingAudioObjects().unwrap();
+            }
+            stream.Stop().unwrap();
+            drop((left, stream, formats));
+            let _ = CloseHandle(event);
+        }
     }
 }

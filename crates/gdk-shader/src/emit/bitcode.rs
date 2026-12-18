@@ -12,6 +12,8 @@ use crate::structure::Map;
 /// Mac: the clean-up passes over a finished module (from staged-copy), off
 /// unless `emit::Options::shader_clean` asks for them.
 pub(crate) mod opt;
+/// Mac: the native MSL backend (`MACBOX_SHADER_BACKEND=msl`).
+pub(crate) mod msl;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -64,6 +66,9 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// A thread's own variable (internal, address space 0, starting
+    /// undefined): this constant, its undefined value.
+    private: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -238,6 +243,14 @@ pub(crate) struct Module {
     /// then taken instead. [`Module::extract`] chooses. Mac
     /// (`lower::pages`, macOS port).
     pub tails: Map<V, [Option<(V, V)>; 4]>,
+    /// Mac: the clean-up passes being run ([`opt`]; `Module::assume`).
+    passes: u32,
+    /// Mac: whether the program writes a buffer, and a texture, a title
+    /// read can show, worked out once before the passes (`opt::more`).
+    written: Option<(bool, bool)>,
+    /// Mac: which reads give the same value for the whole run of the
+    /// shader: the host's tables', buffers', textures' (`opt::more`).
+    same: [bool; 3],
 }
 
 impl Module {
@@ -323,6 +336,52 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+    /// Whether `v` may be a constant to the host's compiler: a constant, a
+    /// phi (unfilled yet, [`Op::Phi`]), or arithmetic of those alone; past
+    /// a few hundred values looked at, it may.
+    pub fn maybe_constant(&self, v: V) -> bool {
+        fn walk(m: &Module, v: V, seen: &mut HashMap<V, bool>) -> bool {
+            let V::Inst(i) = v else { return true };
+            if let Some(&r) = seen.get(&v) {
+                return r;
+            }
+            if seen.len() > 256 {
+                return true;
+            }
+            seen.insert(v, true);
+            let mut all = |vs: &[V]| vs.iter().all(|&x| walk(m, x, seen));
+            let r = match &m.insts[i as usize].op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => all(&[*a, *b]),
+                Op::Cast(_, a) | Op::Extract(a, _) => all(&[*a]),
+                Op::Select(c, t, f) => all(&[*c, *t, *f]),
+                // The float math the host's compiler can fold (`dx.op.unary.f32`, ...).
+                Op::Call(f, args) => {
+                    let name = &m.funcs[*f as usize].name;
+                    ["unary.", "binary.", "tertiary."].iter().any(|k| name.starts_with(&format!("dx.op.{k}"))) && all(args)
+                }
+                Op::Phi(_) => true,
+                _ => false,
+            };
+            seen.insert(v, r);
+            r
+        }
+        walk(self, v, &mut HashMap::new())
+    }
+
+    /// Whether `v` is a float add, subtract or multiply of type `ty`, or
+    /// `dx.op.tertiary` FMad (46), with no operand [`Self::maybe_constant`]
+    /// (the host's compiler folds `x * 1.0` and `x + -0.0` to `x`).
+    pub fn arith_of_unknowns(&self, v: V, ty: Ty) -> bool {
+        let V::Inst(i) = v else { return false };
+        let inst = &self.insts[i as usize];
+        let args = match &inst.op {
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => vec![*a, *b],
+            Op::Call(f, args) if self.funcs[*f as usize].name.starts_with("dx.op.tertiary.") && self.int_value(args[0]) == Some(46) => args[1..].to_vec(),
+            _ => return false,
+        };
+        inst.ty == ty && !args.iter().any(|&a| self.maybe_constant(a))
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {
@@ -378,8 +437,20 @@ impl Module {
             ptr,
             space,
             init: None,
+            private: None,
         });
         V::Global(self.globals.len() as u32 - 1)
+    }
+
+    /// A thread's own variable of type `ty` (an internal global in address
+    /// space 0, as DXC writes a `static` array), undefined until stored.
+    pub fn private_global(&mut self, name: &str, ty: Ty) -> V {
+        let undef = self.undef(ty);
+        let g = self.global(name, ty, 0);
+        if let (V::Global(n), V::Const(u)) = (g, undef) {
+            self.globals[n as usize].private = Some(u);
+        }
+        g
     }
 
     /// An internal constant global initialised with the constant `init`.
@@ -493,6 +564,13 @@ impl Module {
         let ty = self.ptr_in(elem, space);
         let zero = self.i32(0);
         self.push(block, ty, Op::Gep(arr, ptr, vec![zero, index]))
+    }
+    /// Mac: points [`Module::element`]'s result `element` into `base`, a
+    /// global of the type of the one it pointed into.
+    pub fn rebase(&mut self, element: V, base: V) {
+        let V::Inst(i) = element else { panic!("no element") };
+        let Op::Gep(_, old, _) = &mut self.insts[i as usize].op else { panic!("no element") };
+        *old = base;
     }
     pub fn load(&mut self, block: usize, ptr: V) -> V {
         let TypeDef::Ptr(ty, _) = self.types[self.type_of(ptr).0 as usize] else {
@@ -1492,9 +1570,10 @@ impl Module {
             // [type, address space << 2 | explicit type | constant, init id
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
-            let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
-                None => (0, 0, 0),
+            let (constant, init, linkage) = match (g.init, g.private) {
+                (Some(i), _) => (1, first_const + u64::from(i) + 1, 3),
+                (None, Some(u)) => (0, first_const + u64::from(u) + 1, 3),
+                (None, None) => (0, 0, 0),
             };
             w.record(
                 7,

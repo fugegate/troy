@@ -349,7 +349,7 @@ mod tests {
     fn vgprs(regs: &[(Reg, Value)]) -> Vec<u8> {
         regs.iter()
             .filter_map(|r| match r.0 {
-                Reg::V(v) => Some(v),
+                Reg::V(v) => Some(v as u8),
                 _ => None,
             })
             .collect()

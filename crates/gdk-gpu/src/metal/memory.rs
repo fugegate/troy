@@ -53,6 +53,152 @@ fn next_wrap_id() -> u64 {
 
 /// Wraps by their start.
 static WRAPS: RwLock<BTreeMap<usize, Wrap>> = RwLock::new(BTreeMap::new());
+
+/// mac: CPU-only committed title memory not wrapped yet, by start: its
+/// length (`MACBOX_METAL_LAZY_CPU_WRAPS`, [`defer_wrap`]). A wrap is made
+/// resident in Metal's residency set, which wires every page of it, so a
+/// commit the GPU never reads (XMem's CPU-only memory, or graphics
+/// no-access) would sit wired, pages the title never touched included. It
+/// is wrapped when a lookup first lands in it ([`translate_checked`]). No
+/// entry overlaps a wrap.
+static DEFERRED: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+/// Entries of [`DEFERRED`] (lock-free check), their bytes, and the
+/// entries wrapped since because a lookup landed in them.
+static DEFERRED_COUNT: AtomicU64 = AtomicU64::new(0);
+static DEFERRED_BYTES: AtomicU64 = AtomicU64::new(0);
+static DEFERRED_PROMOTED: AtomicU64 = AtomicU64::new(0);
+/// Wraps made inside a lookup ([`promote_deferred`]): their arrival is told
+/// to the descriptor heaps at the next [`reap`], as their locks may be held
+/// by whoever looked up.
+static ARRIVED_LATER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// `MACBOX_METAL_LAZY_CPU_WRAPS=1`: CPU-only commits are wrapped when the
+/// GPU side first looks an address up in them, not when committed (see
+/// [`DEFERRED`]). Off: every commit is wrapped at once.
+pub(crate) fn lazy_cpu_wraps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MACBOX_METAL_LAZY_CPU_WRAPS");
+        if on {
+            tracing::info!("MACBOX_METAL_LAZY_CPU_WRAPS=1: CPU-only title commits are wrapped (and wired) only once GPU work looks them up");
+        }
+        on
+    })
+}
+
+/// Removes `[at, at + len)` from `map`, keeping what entries hold outside
+/// it; the bytes removed.
+fn remove_deferred_in(map: &mut BTreeMap<usize, usize>, at: usize, len: usize) -> u64 {
+    let end = at.saturating_add(len.max(1));
+    let first = match map.range(..at).next_back() {
+        Some((&s, &l)) if s.saturating_add(l) > at => s,
+        _ => at,
+    };
+    let hit: Vec<(usize, usize)> = map.range(first..end).map(|(&s, &l)| (s, l)).collect();
+    let mut removed = 0u64;
+    for (s, l) in hit {
+        map.remove(&s);
+        let e = s.saturating_add(l);
+        if s < at {
+            map.insert(s, at - s);
+        }
+        if e > end {
+            map.insert(end, e - end);
+        }
+        removed += (e.min(end) - s.max(at)) as u64;
+    }
+    removed
+}
+
+/// Takes the entry of `map` holding `va` out: its start and length.
+fn take_deferred_covering_in(map: &mut BTreeMap<usize, usize>, va: usize) -> Option<(usize, usize)> {
+    let (&s, &l) = map.range(..=va).next_back()?;
+    (va < s.saturating_add(l)).then(|| {
+        map.remove(&s);
+        (s, l)
+    })
+}
+
+/// Records CPU-only committed memory `[at, at + len)` to wrap when GPU work
+/// first looks it up ([`DEFERRED`]), or wraps it now without
+/// `MACBOX_METAL_LAZY_CPU_WRAPS` or where a wrap is already there.
+pub(crate) fn defer_wrap(at: usize, len: usize) {
+    if super::metal().is_none() || len == 0 {
+        return;
+    }
+    if !lazy_cpu_wraps() || !range_unwrapped(at, at.saturating_add(len)) {
+        wrap(at, len);
+        return;
+    }
+    let mut map = DEFERRED.write().unwrap_or_else(|e| e.into_inner());
+    let gone = remove_deferred_in(&mut map, at, len);
+    map.insert(at, len);
+    DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+    DEFERRED_BYTES.fetch_sub(gone, Ordering::Relaxed);
+    DEFERRED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+}
+
+/// Forgets deferred memory in `[at, at + len)` (wrapped or freed now).
+fn forget_deferred(at: usize, len: usize) {
+    if DEFERRED_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut map = DEFERRED.write().unwrap_or_else(|e| e.into_inner());
+    let gone = remove_deferred_in(&mut map, at, len);
+    DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+    DEFERRED_BYTES.fetch_sub(gone, Ordering::Relaxed);
+}
+
+/// Wraps the deferred commits `[va, va + len)` reaches into (a lookup
+/// landed there); whether any was. Called with no wrap lock held, possibly
+/// under `BUILDING.read` and descriptor locks: only a wrap that overlaps
+/// nothing is made (no `BUILDING.write`), and the descriptor heaps hear of
+/// it at the next [`reap`].
+fn promote_deferred(va: usize, len: usize) -> bool {
+    let Some(m) = super::metal() else { return false };
+    let end = va.saturating_add(len.max(1));
+    let mut any = false;
+    let mut at = va;
+    while at < end {
+        let taken = {
+            let mut map = DEFERRED.write().unwrap_or_else(|e| e.into_inner());
+            let t = take_deferred_covering_in(&mut map, at).or_else(|| {
+                // The next entry starting inside the range.
+                let next = map.range(at..end).next().map(|(&s, _)| s)?;
+                take_deferred_covering_in(&mut map, next)
+            });
+            DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+            t
+        };
+        let Some((s, l)) = taken else { break };
+        DEFERRED_BYTES.fetch_sub(l as u64, Ordering::Relaxed);
+        let mut wraps = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        if has_overlap(&wraps, s, l) || !wrap_fast_locked(m, &mut wraps, s, l) {
+            // Never expected: wrapped at the next commit or lookup instead.
+            drop(wraps);
+            let mut map = DEFERRED.write().unwrap_or_else(|e| e.into_inner());
+            map.insert(s, l);
+            DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+            DEFERRED_BYTES.fetch_add(l as u64, Ordering::Relaxed);
+            break;
+        }
+        drop(wraps);
+        DEFERRED_PROMOTED.fetch_add(1, Ordering::Relaxed);
+        ARRIVED_LATER.lock().unwrap_or_else(|e| e.into_inner()).push((s as u64, l as u64));
+        any = true;
+        at = s.saturating_add(l).max(at.saturating_add(1));
+    }
+    any
+}
+
+/// (deferred commits, their bytes, commits wrapped since) for the stats.
+pub(crate) fn deferred_counts() -> (u64, u64, u64) {
+    (
+        DEFERRED_COUNT.load(Ordering::Relaxed),
+        DEFERRED_BYTES.load(Ordering::Relaxed),
+        DEFERRED_PROMOTED.load(Ordering::Relaxed),
+    )
+}
 /// Ranges asked for that ran past their wrap, and lookups that found none.
 static CROSSINGS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -225,6 +371,23 @@ pub(crate) fn wrapped_run_end(at: usize) -> Option<usize> {
     (at < end).then_some(end)
 }
 
+/// The first address in `[va, va + len)` no wrap holds, found by walking from
+/// the wrap holding `va` to the wrap that starts where it ends, and so on;
+/// `None` where wraps hold all of it. Where a view of the range is cut short,
+/// this is the page a wrap must arrive on for the view to be made whole.
+pub(crate) fn first_gap(va: u64, len: u64) -> Option<u64> {
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let end = va.saturating_add(len);
+    let mut at = va;
+    while at < end {
+        match map.range(..=at as usize).next_back() {
+            Some((&start, w)) if (at as usize) - start < w.len => at = (start + w.len) as u64,
+            _ => return Some(at),
+        }
+    }
+    None
+}
+
 /// A live wrap near an address no wrap holds: its start, its length, and the
 /// gap in bytes between it and that address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,6 +437,32 @@ pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Optio
     }
 }
 
+/// The aligned window of [`translate_root_view`] in bytes for a value of
+/// `MACBOX_ROOT_VIEW_MB`: a power of two from 1 to 1024 MiB, else 16 (what
+/// it always was). A root view of a buffer up to twice this spans the whole
+/// buffer, and of a larger one two windows from the one holding the
+/// address. Opt-in: a wider window lets reads far past the bound address
+/// reach the title's data instead of the scratch page.
+fn root_view_chunk_for(value: Option<&str>) -> u64 {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(mb) if (1..=1024).contains(&mb) && mb.is_power_of_two() => mb << 20,
+        _ => 16 << 20,
+    }
+}
+
+/// [`root_view_chunk_for`] of `MACBOX_ROOT_VIEW_MB`, read once.
+fn root_view_chunk() -> u64 {
+    static CHUNK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        let v = std::env::var("MACBOX_ROOT_VIEW_MB").ok();
+        let chunk = root_view_chunk_for(v.as_deref());
+        if chunk != 16 << 20 {
+            tracing::info!(mib = chunk >> 20, "MACBOX_ROOT_VIEW_MB: root views span {} MiB windows (16 by default)", chunk >> 20);
+        }
+        chunk
+    })
+}
+
 /// Translates `va` for a root SRV/UAV bound through a descriptor-heap pair:
 /// if adjacent mapped wraps continue past `va`'s wrap (e.g. 64 KiB XMem
 /// physical-page views of a larger vertex/compute buffer), spans the
@@ -281,20 +470,20 @@ pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Optio
 /// aligned window, stopping at any unmapped gap) and ensures the span has a
 /// heap pair slot (`Place::id`).
 pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
-    const CHUNK: u64 = 16 << 20;
-    const MAX_BUF: u64 = 32 << 20;
+    let chunk = root_view_chunk();
+    let max_buf = 2 * chunk;
     let buf = crate::shadow::buffer_holding(va, 1);
     let (lo_limit, hi_limit) = match buf {
-        Some((start, len)) if len <= MAX_BUF => (start as usize, start.saturating_add(len) as usize),
+        Some((start, len)) if len <= max_buf => (start as usize, start.saturating_add(len) as usize),
         Some((start, len)) => {
             let end = start.saturating_add(len);
-            let lo = (va & !(CHUNK - 1)).max(start);
-            let hi = lo.saturating_add(2 * CHUNK).min(end);
+            let lo = (va & !(chunk - 1)).max(start);
+            let hi = lo.saturating_add(2 * chunk).min(end);
             (lo as usize, hi as usize)
         }
         None => {
-            let lo = va & !(CHUNK - 1);
-            (lo as usize, lo.saturating_add(2 * CHUNK) as usize)
+            let lo = va & !(chunk - 1);
+            (lo as usize, lo.saturating_add(2 * chunk) as usize)
         }
     };
     let va_u = va as usize;
@@ -561,6 +750,10 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
 ///    for at least 4 frames (owned) or 30 frames (virtual).
 /// 2. Cold owned spans unused for at least `min_age` frames when total
 ///    remaining owned spans exceed `owned_bytes_limit` or `owned_count_limit`.
+///
+/// `is_pinned` names spans a live descriptor still uses. They are never
+/// picked, so they cannot spend `max_evict` on calls that cannot evict them.
+/// They still count as live owned bytes and entries.
 fn select_evictable_spans(
     entries: &[(usize, usize, bool, u64)],
     frame: u64,
@@ -568,6 +761,7 @@ fn select_evictable_spans(
     owned_bytes_limit: u64,
     owned_count_limit: usize,
     max_evict: usize,
+    is_pinned: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Vec<(usize, usize)> {
     if entries.is_empty() || max_evict == 0 {
         return Vec::new();
@@ -581,12 +775,11 @@ fn select_evictable_spans(
     for &(s, l, owned, last_used) in &sorted {
         let end = s.saturating_add(l);
         let age = frame.saturating_sub(last_used);
-        if end <= max_end && age >= if owned { 4 } else { 30 } {
-            if out.len() < max_evict {
-                out.push((s, l));
-                continue;
-            }
-        } else if end > max_end {
+        if end <= max_end && age >= if owned { 4 } else { 30 } && out.len() < max_evict && !is_pinned(s, l) {
+            out.push((s, l));
+            continue;
+        }
+        if end > max_end {
             max_end = end;
         }
         if owned {
@@ -601,7 +794,7 @@ fn select_evictable_spans(
             if out.len() >= max_evict || (owned_bytes <= owned_bytes_limit && rem_count <= owned_count_limit) {
                 break;
             }
-            if frame.saturating_sub(lu) >= min_age {
+            if frame.saturating_sub(lu) >= min_age && !is_pinned(s, l) {
                 out.push((s, l));
                 owned_bytes = owned_bytes.saturating_sub(l as u64);
                 rem_count -= 1;
@@ -629,7 +822,19 @@ fn evict_cold_spans(frame: u64) {
             .collect();
         let owned_cnt = snap.iter().filter(|x| x.2).count();
         let min_age = if owned_cnt > 256 { 90 } else { 180 };
-        select_evictable_spans(&snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, MAX_EVICT)
+        // Same lock order as the removal pass below: SPANS before descriptor::metal.
+        let mut is_pinned = |s: usize, l: usize| {
+            spans.get(&(s, l)).is_some_and(|w| crate::descriptor::metal::has_live_uses(w.wrap_id))
+        };
+        select_evictable_spans(
+            &snap,
+            frame,
+            min_age,
+            OWNED_BYTES_LIMIT,
+            OWNED_COUNT_LIMIT,
+            MAX_EVICT,
+            &mut is_pinned,
+        )
     };
     if candidates.is_empty() {
         return;
@@ -668,6 +873,11 @@ fn evict_cold_spans(frame: u64) {
         }
     }
     note_removed_wraps(&removed_wrap_ids);
+    if !removed_wrap_ids.is_empty() {
+        // Released through the grave, once the work in flight has run.
+        let committed = super::lifetime::last_committed();
+        super::lifetime::note(super::lifetime::Kind::SpanEvict, 0, removed_wrap_ids.len() as u64, committed, committed);
+    }
     for v in views {
         bury_view(v);
     }
@@ -848,8 +1058,21 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         collect(hit.handle, hit.wrap_id);
         return Some((hit, is_single));
     }
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    let place = find(&map, va as usize);
+    let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut place = find(&map, va as usize);
+    // mac: a lookup that lands in a deferred CPU-only commit wraps it.
+    if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
+        let short = match place {
+            None => true,
+            Some(p) => (p.left as u64) < len && span(&map, va as usize, len as usize).is_none(),
+        };
+        if short {
+            drop(map);
+            promote_deferred(va as usize, len as usize);
+            map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+            place = find(&map, va as usize);
+        }
+    }
     let mut is_single = true;
     let found = match place {
         Some(p) if (p.left as u64) < len => match span(&map, va as usize, len as usize) {
@@ -902,6 +1125,43 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         }
     }
     found.map(|p| (p, is_single))
+}
+
+/// mac: the buffer `va` is in, `va`'s byte in it, and how many bytes from
+/// `va` (up to `want`, at least what is left of `va`'s own wrap) lie in
+/// that buffer at consecutive bytes: the wrap holding `va` and the wraps
+/// side by side that continue it, as the views of one physical section
+/// mapped one after another do. Makes nothing; marks the wraps as handed
+/// to GPU work, so that their unmapping waits for it.
+/// (`MACBOX_TARGETS_IN_TITLE`: where a texture over title memory goes.)
+pub(crate) fn run_in_buffer(va: usize, want: usize) -> Option<(Handle, u64, usize)> {
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    run_in(&map, va, want)
+}
+
+fn run_in(map: &BTreeMap<usize, Wrap>, va: usize, want: usize) -> Option<(Handle, u64, usize)> {
+    let (&first, w) = map.range(..=va).next_back()?;
+    let offset = va - first;
+    if offset >= w.len {
+        return None;
+    }
+    w.touched.store(true, Ordering::Release);
+    touch_used(w);
+    let mut left = w.len - offset;
+    let (mut next_at, mut next_base) = (first + w.len, w.base_offset + w.len);
+    while left < want {
+        match map.get(&next_at) {
+            Some(n) if n.handle == w.handle && n.base_offset == next_base => {
+                n.touched.store(true, Ordering::Release);
+                touch_used(n);
+                left += n.len;
+                next_at += n.len;
+                next_base += n.len;
+            }
+            _ => break,
+        }
+    }
+    Some((w.handle, (w.base_offset + offset) as u64, left))
 }
 
 /// A span holding `[va, va + len)`: one made already, else one made now
@@ -1193,6 +1453,52 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
 /// wrap already starts there with that length. Ranges overlapping older
 /// wraps replace them (the memory was released and committed again).
 pub(crate) fn wrap(at: usize, len: usize) {
+    let started = super::queue::stats_timing_on().then(std::time::Instant::now);
+    wrap_untimed(at, len);
+    if let Some(started) = started {
+        cost(Cost::Wrap, started);
+    }
+}
+
+/// Wraps `[at, at + len)`, which overlaps no wrap in `map` (`WRAPS`' lock
+/// held); whether Metal made it.
+fn wrap_fast_locked(m: &super::Metal, map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> bool {
+    match wrap_writable(m, at, len) {
+        Some(w) => {
+            let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
+                || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
+            let id = super::pages::added(at as u64, len as u64, w.gpu);
+            map.insert(
+                at,
+                Wrap {
+                    len,
+                    handle: w.handle,
+                    base_offset: 0,
+                    gpu: w.gpu,
+                    id,
+                    wrap_id: next_wrap_id(),
+                    owned: true,
+                    touched: AtomicBool::new(false),
+                    last_used: AtomicU64::new(crate::frame::current()),
+                },
+            );
+            WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
+            WRAP_EPOCH.fetch_add(1, Ordering::Release);
+            if adj_touched {
+                note_grown_wrap(at);
+            }
+            true
+        }
+        None => {
+            if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
+            }
+            false
+        }
+    }
+}
+
+fn wrap_untimed(at: usize, len: usize) {
     let Some(m) = super::metal() else { return };
     if len == 0 {
         return;
@@ -1205,41 +1511,10 @@ pub(crate) fn wrap(at: usize, len: usize) {
             return;
         }
         if !has_overlap(&map, at, len) {
-            let wrapped = match wrap_writable(m, at, len) {
-                Some(w) => {
-                    let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
-                        || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
-                    let id = super::pages::added(at as u64, len as u64, w.gpu);
-                    map.insert(
-                        at,
-                        Wrap {
-                            len,
-                            handle: w.handle,
-                            base_offset: 0,
-                            gpu: w.gpu,
-                            id,
-                            wrap_id: next_wrap_id(),
-                            owned: true,
-                            touched: AtomicBool::new(false),
-                            last_used: AtomicU64::new(crate::frame::current()),
-                        },
-                    );
-                    WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
-                    WRAP_EPOCH.fetch_add(1, Ordering::Release);
-                    if adj_touched {
-                        note_grown_wrap(at);
-                    }
-                    true
-                }
-                None => {
-                    if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
-                        tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
-                    }
-                    false
-                }
-            };
+            let wrapped = wrap_fast_locked(m, &mut map, at, len);
             drop(map);
             if wrapped {
+                forget_deferred(at, len);
                 crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
             }
             return;
@@ -1260,42 +1535,11 @@ pub(crate) fn wrap(at: usize, len: usize) {
             finish_removed(removed);
             continue;
         }
-        let wrapped = match wrap_writable(m, at, len) {
-            Some(w) => {
-                let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
-                    || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
-                let id = super::pages::added(at as u64, len as u64, w.gpu);
-                map.insert(
-                    at,
-                    Wrap {
-                        len,
-                        handle: w.handle,
-                        base_offset: 0,
-                        gpu: w.gpu,
-                        id,
-                        wrap_id: next_wrap_id(),
-                        owned: true,
-                        touched: AtomicBool::new(false),
-                        last_used: AtomicU64::new(crate::frame::current()),
-                    },
-                );
-                WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
-                WRAP_EPOCH.fetch_add(1, Ordering::Release);
-                if adj_touched {
-                    note_grown_wrap(at);
-                }
-                true
-            }
-            None => {
-                if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
-                    tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
-                }
-                false
-            }
-        };
+        let wrapped = wrap_fast_locked(m, &mut map, at, len);
         drop(map);
         drop(_building);
         if wrapped {
+            forget_deferred(at, len);
             crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
         }
         return;
@@ -1313,7 +1557,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
 /// Wraps `[at, at + len)` of title memory for the GPU with every page
 /// temporarily writable so Metal maps the pages read-write in the GPU MMU
 /// even when the write watch currently guards them read-only.
-fn wrap_writable(m: &super::Metal, at: usize, len: usize) -> Option<super::Wrapped> {
+pub(crate) fn wrap_writable(m: &super::Metal, at: usize, len: usize) -> Option<super::Wrapped> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
@@ -1599,23 +1843,33 @@ fn drain_deferred_ids() {
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
+    // mac: wraps made inside lookups (`promote_deferred`) reach the heaps.
+    let arrived = std::mem::take(&mut *ARRIVED_LATER.lock().unwrap_or_else(|e| e.into_inner()));
+    for (at, len) in arrived {
+        crate::descriptor::metal::wraps_arrived(at, len);
+    }
+    // mac: by the clock too when asked for (`MACBOX_METAL_EVICT_CLOCK`); the
+    // call notes this present's time.
+    let by_clock = super::texture::evict_clock_due(frame);
     if frame.is_multiple_of(30) && frame > 0 {
         super::texture::evict_unused(frame);
         evict_cold_spans(frame);
+    } else if by_clock {
+        super::texture::evict_unused(frame);
     }
     let Some(m) = super::metal() else { return };
     let done = m.completed();
     drain_deferred_ids();
-    // The newest present whose work has all run.
+    // The newest present whose work has all run, and its serial.
     let mut finished = None;
     {
         let mut presents = PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
         presents.push_back((frame, last_serial));
         while presents.front().is_some_and(|&(_, serial)| serial <= done) {
-            finished = presents.pop_front().map(|(f, _)| f);
+            finished = presents.pop_front();
         }
     }
-    let Some(finished) = finished else { return };
+    let Some((finished, finished_serial)) = finished else { return };
     let mut popped = Vec::new();
     {
         let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1650,6 +1904,17 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
             }
         });
     }
+    if !objects.is_empty() || !memories.is_empty() {
+        // Gone `GRAVE_FRAMES` presents or more before the newest present
+        // whose work (through `finished_serial`) has all run.
+        super::lifetime::note(
+            super::lifetime::Kind::GraveRelease,
+            0,
+            (objects.len() + memories.len()) as u64,
+            finished_serial,
+            finished_serial,
+        );
+    }
     for handle in objects {
         m.release(handle);
     }
@@ -1664,20 +1929,124 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
 /// to run there would write over it. Stops early only once the GPU has failed
 /// a command buffer since it began (a queue in an error state may not move).
 fn wait_for_gpu() {
-    wait_for_serial(super::queue::pending_token());
+    wait_for_serial_as(super::queue::pending_token(), Cost::UnmapWait);
+}
+
+/// What the title's threads spend in this module, for the frame lines
+/// (`MACBOX_METAL_STATS`): a title thread that waits here for the GPU, or
+/// for a wrap to be made, is a frame that does not come.
+#[derive(Clone, Copy)]
+pub(crate) enum Cost {
+    /// Unmappings that waited for the GPU to run everything submitted.
+    UnmapWait,
+    /// Waits for a serial an earlier unmapping left (physical pages used again).
+    ReuseWait,
+    /// `wrap` and `unwrap` calls, whole (locks, the bridge, waits).
+    Wrap,
+    Unwrap,
+    /// Unmappings that did not wait (`MACBOX_METAL_UNMAP_WAIT=pinned`).
+    UnmapNoWait,
+}
+
+/// Per [`Cost`]: calls, nanoseconds, and the longest one (ns) since the last
+/// [`take_cost_max`].
+static COSTS: [[AtomicU64; 3]; 5] = [const { [const { AtomicU64::new(0) }; 3] }; 5];
+
+fn cost(which: Cost, started: std::time::Instant) {
+    let ns = started.elapsed().as_nanos() as u64;
+    let c = &COSTS[which as usize];
+    c[0].fetch_add(1, Ordering::Relaxed);
+    c[1].fetch_add(ns, Ordering::Relaxed);
+    c[2].fetch_max(ns, Ordering::Relaxed);
+}
+
+/// The running sums: calls and nanoseconds per [`Cost`], in its order.
+pub(crate) fn cost_sums() -> [(u64, u64); 5] {
+    std::array::from_fn(|i| (COSTS[i][0].load(Ordering::Relaxed), COSTS[i][1].load(Ordering::Relaxed)))
+}
+
+/// The longest call of each [`Cost`] since the last call (ns).
+pub(crate) fn take_cost_max() -> [u64; 5] {
+    std::array::from_fn(|i| COSTS[i][2].swap(0, Ordering::Relaxed))
+}
+
+/// mac: `MACBOX_METAL_UNMAP_WAIT=pinned` (unset or `all`: as before): an
+/// unmapping waits for the GPU only when recorded or submitted work still
+/// names (pins) memory it removes. Without it every unmapping of memory
+/// ever shown to the GPU waits until the GPU has run all that was submitted
+/// so far, about a frame of GPU time on the title's thread per call while
+/// the title streams. With it, work that reaches the memory only through
+/// the page tables (an address a shader computes) is not waited for: a
+/// title frees such memory once its own fences say the GPU is done with it,
+/// as on the console, and the page-table ids are still kept until the work
+/// in flight has run. A title that frees memory its submitted work still
+/// reads would show stale data for that work: off unless asked for.
+fn unmap_wait_pinned_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = unmap_wait_rule(std::env::var("MACBOX_METAL_UNMAP_WAIT").ok().as_deref());
+        if on {
+            tracing::info!(
+                "MACBOX_METAL_UNMAP_WAIT=pinned: unmappings wait for the GPU only when recorded or submitted work still names the memory"
+            );
+        }
+        on
+    })
+}
+
+/// [`unmap_wait_pinned_only`]'s rule.
+fn unmap_wait_rule(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("pinned"))
+}
+
+/// Whether an unmapping that removed `removed` waits for the GPU:
+/// `pinned_only` is [`unmap_wait_pinned_only`].
+fn unmap_waits(needs_wait: bool, pinned: bool, pinned_only: bool) -> bool {
+    needs_wait && (pinned || !pinned_only)
+}
+
+/// Whether recorded or in-flight work pins `handle`.
+fn is_pinned(handle: Handle) -> bool {
+    PIN_STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.counts.contains_key(&handle))
 }
 
 /// Waits until the GPU has finished submission token `token` (with the same
 /// error-state bailout as [`wait_for_gpu`]).
 pub(crate) fn wait_for_serial(token: u64) {
+    wait_for_serial_as(token, Cost::ReuseWait);
+}
+
+fn wait_for_serial_as(token: u64, which: Cost) {
+    let entered = std::time::Instant::now();
     let Some(serial) = super::queue::serial_for_token(token) else { return };
     let Some(m) = super::metal() else { return };
     if m.completed() >= serial {
         super::queue::advance_finished_tokens();
         return;
     }
+    wait_until_run(m, serial);
+    cost(which, entered);
+    let waited = entered.elapsed();
+    if waited >= std::time::Duration::from_millis(50) && super::queue::stats_timing_on() {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 40 || n.is_power_of_two() {
+            tracing::info!(
+                n,
+                ms = format_args!("{:.0}", waited.as_secs_f64() * 1e3),
+                path = if matches!(which, Cost::UnmapWait) { "unmap" } else { "reuse" },
+                submits = super::queue::thread_executes(),
+                "metal: a title thread waited for the GPU to run what was submitted"
+            );
+        }
+    }
+}
+
+fn wait_until_run(m: &super::Metal, serial: u64) {
     let (started, errors) = (std::time::Instant::now(), m.errors());
+    let mut next = 0;
     while m.completed() < serial {
+        super::queue::note_long_wait("an unmapping (for the GPU to run what was submitted)", started, &mut next);
         if m.errors() > 0 {
             // Once Metal enters an error state, encodeSignalEvent does not fire
             // on ignored command buffers even though completion handlers still
@@ -1712,6 +2081,14 @@ struct Removed {
     /// or exposed in a page table, so in-flight GPU work may still access its
     /// physical pages or page-table id.
     needs_wait: bool,
+    /// True if recorded or in-flight work still pins a removed wrap's or
+    /// span's buffer (`MACBOX_METAL_UNMAP_WAIT=pinned` waits only then).
+    pinned: bool,
+    /// True if a removed wrap or span GPU work may have used is a Metal
+    /// buffer over the title's own pages (`owned`), not a slice of a
+    /// physical section's buffer: it is valid only while those pages stay
+    /// mapped, so the pages may not go before that work has run.
+    owned_exposed: bool,
     wraps: Vec<Wrap>,
     ids: Vec<u32>,
     views: Vec<Handle>,
@@ -1728,6 +2105,15 @@ fn finish_removed(removed: Removed) {
     // removed wrap/span was ever exposed to GPU work (`translate` or page table).
     // Wraps that were never referenced by the GPU (e.g. CPU-detiled textures
     // and unused streaming pages) cannot be touched by in-flight commands.
+    if !unmap_waits(removed.needs_wait, removed.pinned, unmap_wait_pinned_only()) {
+        if removed.needs_wait {
+            COSTS[Cost::UnmapNoWait as usize][0].fetch_add(1, Ordering::Relaxed);
+        }
+        // No wait: the page-table ids stay until the work in flight has run
+        // (as for the unmappings that defer their wait).
+        let _ = finish_deferred_removed(removed, false);
+        return;
+    }
     if removed.needs_wait {
         wait_for_gpu();
     }
@@ -1744,6 +2130,23 @@ pub(crate) fn unwrap(at: usize, len: usize) {
     if super::metal().is_none() {
         return;
     }
+    let started = super::queue::stats_timing_on().then(std::time::Instant::now);
+    unwrap_untimed(at, len);
+    if let Some(started) = started {
+        cost(Cost::Unwrap, started);
+    }
+}
+
+fn unwrap_untimed(at: usize, len: usize) {
+    // mac: a deferred commit (`len` 0: the one starting at `at`) goes too.
+    if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
+        let whole = if len == 0 {
+            DEFERRED.read().unwrap_or_else(|e| e.into_inner()).get(&at).copied().unwrap_or(1)
+        } else {
+            len
+        };
+        forget_deferred(at, whole);
+    }
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
@@ -1754,7 +2157,19 @@ pub(crate) fn unwrap(at: usize, len: usize) {
         // The title gives the pages to other data once its unmapping returns:
         // remove first so no newly submitted work can resolve them, then drain
         // everything already submitted before returning.
+        let committed = super::lifetime::last_committed();
+        let seen = removed.needs_wait;
+        let waited = unmap_waits(seen, removed.pinned, unmap_wait_pinned_only());
         finish_removed(removed);
+        if seen {
+            super::lifetime::note(
+                super::lifetime::Kind::Unwrap,
+                at as u64,
+                len as u64,
+                committed,
+                if waited { committed } else { 0 },
+            );
+        }
     }
 }
 
@@ -1782,14 +2197,110 @@ fn coalesce_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     merged
 }
 
-fn finish_deferred_removed(removed: Removed) -> Option<u64> {
+/// When an unmapping of physical-page views that took a span over the
+/// title's own pages with it waits for the GPU (`MACBOX_METAL_SPAN_UNMAP_WAIT`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SpanUnmapWait {
+    /// `0`: never (GPU page faults).
+    Never,
+    /// Unset or anything else: whenever work submitted may still run.
+    Always,
+    /// `pinned` (opt-in): only when recorded or submitted work still names
+    /// (pins) a removed span or wrap, as `MACBOX_METAL_UNMAP_WAIT=pinned`
+    /// does for other unmappings.
+    Pinned,
+}
+
+/// [`span_unmap_wait`]'s rule.
+fn span_unmap_wait_rule(value: Option<&str>) -> SpanUnmapWait {
+    match value.map(str::trim) {
+        Some("0") => SpanUnmapWait::Never,
+        Some(v) if v.eq_ignore_ascii_case("pinned") => SpanUnmapWait::Pinned,
+        _ => SpanUnmapWait::Always,
+    }
+}
+
+/// Whether an unmapping that took a span over the title's pages with it may
+/// wait for the GPU: `pinned` says whether recorded or submitted work still
+/// names a removed buffer.
+fn span_unmap_waits_for(rule: SpanUnmapWait, pinned: bool) -> bool {
+    match rule {
+        SpanUnmapWait::Never => false,
+        SpanUnmapWait::Always => true,
+        SpanUnmapWait::Pinned => pinned,
+    }
+}
+
+/// mac: `MACBOX_METAL_SPAN_UNMAP_WAIT` (on unless `0`): unmapping
+/// physical-page views waits for the GPU when a span over the title's own
+/// pages went with them (`crate::gpu_lifetime::deferred_unmap_waits`).
+///
+/// `pinned` (opt-in, A/B): only when recorded or submitted work still names
+/// a removed span or wrap. Each such wait drains the GPU on the title's
+/// thread (about a frame of GPU time), then leaves the GPU idle while the
+/// title records again: the largest source of in-frame GPU idle measured.
+/// Work that reaches a span only through a descriptor, an address a shader
+/// computes, or an acceleration structure is not waited for: a title frees
+/// memory once its own fences say the GPU is done with it, and the span's
+/// page-table ids are still kept until the work in flight has run. GPU page
+/// faults would show as GPU errors and suspects in the lifetime log.
+fn span_unmap_wait() -> SpanUnmapWait {
+    static RULE: std::sync::OnceLock<SpanUnmapWait> = std::sync::OnceLock::new();
+    *RULE.get_or_init(|| {
+        let rule = span_unmap_wait_rule(std::env::var("MACBOX_METAL_SPAN_UNMAP_WAIT").ok().as_deref());
+        match rule {
+            SpanUnmapWait::Never => tracing::warn!(
+                "MACBOX_METAL_SPAN_UNMAP_WAIT=0: physical views are unmapped while GPU work may still read them through a span (GPU page faults)"
+            ),
+            SpanUnmapWait::Pinned => tracing::info!(
+                "MACBOX_METAL_SPAN_UNMAP_WAIT=pinned: unmappings that take a span with them wait for the GPU only when recorded or submitted work still names it"
+            ),
+            SpanUnmapWait::Always => {}
+        }
+        rule
+    })
+}
+
+/// Deferred unmappings that waited for the GPU (a span over the title's
+/// pages went), those that did not need to, and those that went without a
+/// wait because no recorded or submitted work named what went
+/// (`MACBOX_METAL_SPAN_UNMAP_WAIT=pinned`): running counts.
+static SPAN_UNMAP_WAITS: AtomicU64 = AtomicU64::new(0);
+static DEFERRED_UNMAPS: AtomicU64 = AtomicU64::new(0);
+static SPAN_UNMAP_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// (deferred unmappings, of them waited for the GPU because a span over
+/// the title's pages went, of them not waited for because nothing pinned
+/// it) so far.
+pub(crate) fn deferred_unmap_counts() -> (u64, u64, u64) {
+    (
+        DEFERRED_UNMAPS.load(Ordering::Relaxed),
+        SPAN_UNMAP_WAITS.load(Ordering::Relaxed),
+        SPAN_UNMAP_SKIPS.load(Ordering::Relaxed),
+    )
+}
+
+/// Finishes a removal without waiting for the GPU, unless `wait_owned` and
+/// a Metal buffer over the title's own pages that unfinished work may name
+/// went ([`Removed::owned_exposed`]): the caller unmaps the pages next.
+/// Returns the token to wait for before the memory is used again, if the
+/// GPU may still be running work that names it.
+fn finish_deferred_removed(removed: Removed, wait_owned: bool) -> Option<u64> {
     if removed.is_empty() {
         return None;
     }
     let wait_token = if removed.needs_wait {
         // Lock-free FIFO token: never stalls the streaming thread on `flush_submits`.
         let token = super::queue::pending_token();
-        if super::queue::token_finished(token) {
+        let finished = super::queue::token_finished(token);
+        if crate::gpu_lifetime::deferred_unmap_waits(true, removed.owned_exposed, finished, wait_owned) {
+            // The view's pages are unmapped (or made zero pages) once this
+            // returns; the span's GPU mapping is over those pages.
+            SPAN_UNMAP_WAITS.fetch_add(1, Ordering::Relaxed);
+            wait_for_serial_as(token, Cost::UnmapWait);
+            super::pages::free_ids(&removed.ids);
+            None
+        } else if finished {
             super::pages::free_ids(&removed.ids);
             None
         } else {
@@ -1815,7 +2326,10 @@ fn finish_deferred_removed(removed: Removed) -> Option<u64> {
 /// its backing `MetalPhysicalHeap` buffer stays live and resident until freed,
 /// page-table ids are deferred until in-flight work finishes, and the caller
 /// records the returned serial so any later reuse of the same physical page
-/// waits only if that serial is still running.
+/// waits only if that serial is still running. A span across views of
+/// several sections is a buffer over the title's own pages, not a section
+/// slice: when one goes, this waits for the work in flight first
+/// (`MACBOX_METAL_SPAN_UNMAP_WAIT`), as the caller unmaps the pages next.
 pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     super::metal()?;
     let removed = {
@@ -1824,7 +2338,37 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
         remove_in(&mut map, at, len)
     };
-    finish_deferred_removed(removed)
+    note_deferred(at, len, removed, span_unmap_wait())
+}
+
+/// [`finish_deferred_removed`] for an unmapping of physical-page views at
+/// `[at, at + len)`, noted in the lifetime log (`super::lifetime`).
+fn note_deferred(at: usize, len: usize, removed: Removed, rule: SpanUnmapWait) -> Option<u64> {
+    if removed.is_empty() {
+        return None;
+    }
+    let wait_owned = span_unmap_waits_for(rule, removed.pinned);
+    if rule == SpanUnmapWait::Pinned && !wait_owned && removed.needs_wait && removed.owned_exposed {
+        SPAN_UNMAP_SKIPS.fetch_add(1, Ordering::Relaxed);
+    }
+    DEFERRED_UNMAPS.fetch_add(1, Ordering::Relaxed);
+    let committed = super::lifetime::last_committed();
+    let seen = removed.needs_wait;
+    let owned = removed.owned_exposed;
+    let waits = seen && owned && wait_owned;
+    let token = finish_deferred_removed(removed, wait_owned);
+    // Noted only when GPU work may have named what went. A span over the
+    // title's pages that went with no wait (`MACBOX_METAL_SPAN_UNMAP_WAIT=0`)
+    // is noted as an unwrap that did not wait, a suspect.
+    if seen {
+        let (kind, waited_for) = match (waits, owned) {
+            (true, _) => (super::lifetime::Kind::UnwrapDeferredWaited, committed),
+            (false, true) => (super::lifetime::Kind::Unwrap, 0),
+            (false, false) => (super::lifetime::Kind::UnwrapDeferred, 0),
+        };
+        super::lifetime::note(kind, at as u64, len as u64, committed, waited_for);
+    }
+    token
 }
 
 /// Batched version of [`unwrap_deferred`] for an `XMemUnmap` spanning many
@@ -1848,7 +2392,8 @@ pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         remove_intervals_in(&mut map, &intervals)
     };
-    finish_deferred_removed(removed)
+    let (lo, hi) = (intervals[0].0, intervals[intervals.len() - 1].1);
+    note_deferred(lo, hi - lo, removed, span_unmap_wait())
 }
 
 fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed {
@@ -1874,6 +2419,7 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
             if let Some(w) = spans.remove(&key) {
                 removed.any_unmapped = true;
                 removed.needs_wait = true;
+                removed.pinned |= is_pinned(w.handle);
                 removed_wrap_ids.push(w.wrap_id);
                 if let Some(id) = w.id
                     && super::pages::unmap_pair(id)
@@ -1882,6 +2428,7 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
                 }
                 removed.views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
                 if w.owned {
+                    removed.owned_exposed = true;
                     removed.wraps.push(w);
                 }
             }
@@ -1916,6 +2463,8 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
             let touched = w.touched.load(Ordering::Acquire);
             if touched || exposed || !views.is_empty() {
                 removed.needs_wait = true;
+                removed.pinned |= is_pinned(w.handle);
+                removed.owned_exposed |= w.owned;
                 removed_wrap_ids.push(w.wrap_id);
             }
             removed.views.extend(views);
@@ -1990,15 +2539,110 @@ pub(crate) fn wrapped_spans_in(lo: usize, hi: usize) -> Vec<(usize, usize)> {
     out
 }
 
+/// For a crash report (`gdk_loader::note_addresses_with`): the wrap that
+/// holds `address`, written to `out`; whether there is one. Runs on a
+/// thread stopped in an exception, which may hold `WRAPS`: it never waits
+/// for the lock (it says `wraps busy` instead) and takes nothing from the
+/// heap.
+pub(crate) fn describe_address(address: usize, out: &mut dyn std::fmt::Write) -> bool {
+    let map = match WRAPS.try_read() {
+        Ok(map) => map,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return out.write_str("wraps busy").is_ok();
+        }
+    };
+    describe_in(&map, address, crate::frame::current(), out)
+}
+
+fn describe_in(map: &BTreeMap<usize, Wrap>, address: usize, frame: u64, out: &mut dyn std::fmt::Write) -> bool {
+    let Some((&start, w)) = map.range(..=address).next_back().filter(|&(&start, w)| address - start < w.len) else {
+        return false;
+    };
+    // A wrap of its own buffer, or a view of a physical section's buffer.
+    let kind = if w.owned { "wrap" } else { "section view wrap" };
+    let used = if w.touched.load(Ordering::Acquire) { "handed to GPU work" } else { "never handed to GPU work" };
+    let idle = frame.saturating_sub(w.last_used.load(Ordering::Relaxed));
+    write!(
+        out,
+        "{kind} {start:#x}+{:#x} (id {}, buffer offset {:#x}, {used}, last {idle} frames ago)",
+        w.len, w.wrap_id, w.base_offset
+    )
+    .is_ok()
+}
+
+/// Frames since last use that split [`age_buckets`]: up to 60, 300 and
+/// 1800, then older.
+const AGE_EDGES: [u64; 3] = [60, 300, 1800];
+
+/// Bytes of `(age in frames, len)` entries by [`AGE_EDGES`].
+fn age_buckets(entries: &[(u64, u64)]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    for &(age, len) in entries {
+        let k = AGE_EDGES.iter().position(|&edge| age <= edge).unwrap_or(AGE_EDGES.len());
+        out[k] += len;
+    }
+    out
+}
+
+/// Diagnostics (`MACBOX_METAL_PROGRAM_BINDS`): where `[va, va + len)` is
+/// for the GPU. The wrap holding `va` (`own`: a title commit wrapped whole;
+/// `slice`: a physical-page view, in its section's buffer), the bytes from
+/// `va` that lie at consecutive bytes of that buffer, and the span holding
+/// the range if one is made (`virt`: in the section's buffer; `root`/`buf`:
+/// a second, no-copy GPU mapping of the pages). Reads only; marks nothing.
+pub(crate) fn describe(va: usize, len: usize) -> String {
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some((&first, w)) = map.range(..=va).next_back().filter(|(s, w)| va < **s + w.len) else {
+        return "wrap=none".to_owned();
+    };
+    let kind = if w.owned { "own" } else { "slice" };
+    let mut left = w.len - (va - first);
+    let (mut next_at, mut next_base, mut wraps) = (first + w.len, w.base_offset + w.len, 1u32);
+    while left < len {
+        match map.get(&next_at) {
+            Some(n) if n.handle == w.handle && n.base_offset == next_base => {
+                left += n.len;
+                next_at += n.len;
+                next_base += n.len;
+                wraps += 1;
+            }
+            _ => break,
+        }
+    }
+    let wrap_len = w.len;
+    drop(map);
+    let end = va.saturating_add(len);
+    let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+    let span = spans
+        .range(..=(va, usize::MAX))
+        .rev()
+        .take(64)
+        .find(|&(&(s, l), _)| s <= va && s + l >= end)
+        .map(|(&(_, l), sw)| format!("{}({}K)", if !sw.owned { "virt" } else if sw.id.is_some() { "root" } else { "buf" }, l >> 10))
+        .unwrap_or_else(|| "none".to_owned());
+    format!("wrap={kind}({}K) run={}K/{wraps}wraps span={span}", wrap_len >> 10, left.min(len) >> 10)
+}
+
 /// Diagnostic breakdown of `WRAPS` and `SPANS` (called only when `MACBOX_METAL_STATS` is set).
+///
+/// `wrap_age` splits the resident owned wraps and spans (the residency
+/// set's `w=`) by frames since MacBox last handed them to GPU work. It
+/// reads the wraps' own fields only: nothing here may ask
+/// `descriptor::metal` about a wrap's uses, which is for whoever is about
+/// to release it (under `BUILDING.write`).
 pub(crate) fn debug_stats() -> String {
     let (mut wo_c, mut wo_b, mut ws_c, mut ws_b) = (0u64, 0u64, 0u64, 0u64);
+    let now = crate::frame::current();
+    // Owned wraps and spans: (age, len).
+    let mut owned: Vec<(u64, u64)> = Vec::new();
     {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         for w in map.values() {
             if w.owned {
                 wo_c += 1;
                 wo_b += w.len as u64;
+                owned.push((now.saturating_sub(w.last_used.load(Ordering::Relaxed)), w.len as u64));
             } else {
                 ws_c += 1;
                 ws_b += w.len as u64;
@@ -2006,10 +2650,12 @@ pub(crate) fn debug_stats() -> String {
         }
     }
     let (mut sr_c, mut sr_b, mut sr_hot, mut sb_c, mut sb_b, mut sv_c) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-    let now = crate::frame::current();
     {
         let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
         for w in spans.values() {
+            if w.owned {
+                owned.push((now.saturating_sub(w.last_used.load(Ordering::Relaxed)), w.len as u64));
+            }
             if !w.owned {
                 sv_c += 1;
             } else if w.id.is_some() {
@@ -2024,15 +2670,150 @@ pub(crate) fn debug_stats() -> String {
             }
         }
     }
+    let ages = age_buckets(&owned);
+    let (d_c, d_b, d_p) = deferred_counts();
     format!(
-        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c}",
-        wo_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20
+        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c} \
+         wrap_age=(<=60:{}M <=300:{}M <=1800:{}M older:{}M) cpu_only_unwrapped={d_c}({}M promoted={d_p}) {} {}",
+        wo_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20,
+        ages[0] >> 20, ages[1] >> 20, ages[2] >> 20, ages[3] >> 20, d_b >> 20,
+        super::pages::locality_text(),
+        crate::alias::section_text(),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_view_window_is_16_mib_unless_a_power_of_two_is_asked_for() {
+        assert_eq!(root_view_chunk_for(None), 16 << 20);
+        assert_eq!(root_view_chunk_for(Some("64")), 64 << 20);
+        assert_eq!(root_view_chunk_for(Some(" 1 ")), 1 << 20);
+        assert_eq!(root_view_chunk_for(Some("1024")), 1024 << 20);
+        for bad in ["0", "48", "2048", "x", ""] {
+            assert_eq!(root_view_chunk_for(Some(bad)), 16 << 20, "{bad}");
+        }
+    }
+
+    /// Deferred CPU-only commits: freeing or wrapping part of one keeps
+    /// what lies outside, and a lookup takes out the whole commit it lands in.
+    #[test]
+    fn deferred_commits_are_trimmed_and_taken_whole() {
+        const MIB: usize = 1 << 20;
+        let at = 0x4000_0000;
+        let mut map = BTreeMap::new();
+        map.insert(at, 8 * MIB);
+        map.insert(at + 16 * MIB, MIB);
+        // A decommit in the middle of the first: both ends stay deferred.
+        assert_eq!(remove_deferred_in(&mut map, at + 2 * MIB, MIB), MIB as u64);
+        let pieces: Vec<_> = map.iter().map(|(&s, &l)| (s, l)).collect();
+        assert_eq!(pieces, [(at, 2 * MIB), (at + 3 * MIB, 5 * MIB), (at + 16 * MIB, MIB)]);
+        // Across the end of one piece and the start of nothing else.
+        assert_eq!(remove_deferred_in(&mut map, at + 7 * MIB, 4 * MIB), MIB as u64);
+        assert_eq!(map.get(&(at + 3 * MIB)), Some(&(4 * MIB)));
+        // Nothing there: nothing removed.
+        assert_eq!(remove_deferred_in(&mut map, at + 12 * MIB, MIB), 0);
+        // A lookup inside a piece takes it out whole; one in a gap takes nothing.
+        assert_eq!(take_deferred_covering_in(&mut map, at + 5 * MIB + 7), Some((at + 3 * MIB, 4 * MIB)));
+        assert_eq!(take_deferred_covering_in(&mut map, at + 5 * MIB), None);
+        assert_eq!(take_deferred_covering_in(&mut map, at + 2 * MIB), None, "the end is outside");
+        assert_eq!(take_deferred_covering_in(&mut map, at), Some((at, 2 * MIB)));
+        // `len` 0 counts as one byte (`unwrap` resolves a whole commit's length first).
+        assert_eq!(remove_deferred_in(&mut map, at + 16 * MIB, 0), 1);
+        assert_eq!(map.get(&(at + 16 * MIB + 1)), Some(&(MIB - 1)));
+    }
+
+    /// `MACBOX_METAL_SPAN_UNMAP_WAIT`: unset waits as before, `0` never,
+    /// `pinned` only when work still names what went.
+    #[test]
+    fn a_span_unmapping_waits_unless_told_otherwise() {
+        assert_eq!(span_unmap_wait_rule(None), SpanUnmapWait::Always);
+        assert_eq!(span_unmap_wait_rule(Some("1")), SpanUnmapWait::Always);
+        assert_eq!(span_unmap_wait_rule(Some("all")), SpanUnmapWait::Always);
+        assert_eq!(span_unmap_wait_rule(Some(" 0 ")), SpanUnmapWait::Never);
+        assert_eq!(span_unmap_wait_rule(Some("Pinned")), SpanUnmapWait::Pinned);
+        assert!(span_unmap_waits_for(SpanUnmapWait::Always, false));
+        assert!(span_unmap_waits_for(SpanUnmapWait::Always, true));
+        assert!(!span_unmap_waits_for(SpanUnmapWait::Never, true));
+        assert!(span_unmap_waits_for(SpanUnmapWait::Pinned, true));
+        assert!(!span_unmap_waits_for(SpanUnmapWait::Pinned, false));
+    }
+
+    /// `MACBOX_METAL_UNMAP_WAIT`: only `pinned` changes when an unmapping
+    /// waits for the GPU, and then only memory no work names goes unwaited.
+    #[test]
+    fn an_unmapping_waits_unless_asked_to_wait_for_pinned_memory_only() {
+        assert!(!unmap_wait_rule(None));
+        assert!(!unmap_wait_rule(Some("all")));
+        assert!(!unmap_wait_rule(Some("1")));
+        assert!(unmap_wait_rule(Some(" Pinned ")));
+        // As before: memory ever shown to the GPU waits, other memory does not.
+        assert!(unmap_waits(true, false, false));
+        assert!(unmap_waits(true, true, false));
+        assert!(!unmap_waits(false, false, false));
+        // Pinned only: memory work still names waits; the rest does not.
+        assert!(unmap_waits(true, true, true));
+        assert!(!unmap_waits(true, false, true));
+        assert!(!unmap_waits(false, true, true));
+        // A handle is pinned while a segment's pins name it.
+        let handle: Handle = 0x7e57_0001;
+        assert!(!is_pinned(handle));
+        PIN_STATE.lock().unwrap().get_or_insert_with(PinState::default).counts.insert(handle, 1);
+        assert!(is_pinned(handle));
+        unpin_handles([handle]);
+        assert!(!is_pinned(handle));
+    }
+
+    /// The costs of the title's threads here are summed per kind, with the
+    /// longest call kept until taken.
+    #[test]
+    fn title_costs_sum_calls_time_and_the_longest_call() {
+        let before = cost_sums()[Cost::ReuseWait as usize];
+        cost(Cost::ReuseWait, std::time::Instant::now() - std::time::Duration::from_millis(30));
+        cost(Cost::ReuseWait, std::time::Instant::now() - std::time::Duration::from_millis(10));
+        let after = cost_sums()[Cost::ReuseWait as usize];
+        assert_eq!(after.0 - before.0, 2);
+        assert!(after.1 - before.1 >= 40_000_000);
+        assert!(take_cost_max()[Cost::ReuseWait as usize] >= 30_000_000);
+    }
+
+
+    #[test]
+    fn an_address_is_described_by_the_wrap_that_holds_it() {
+        let mut m = map(&[(0x10_0000, 0x2_0000, 0), (0x20_0000, 0x1_0000, 0)]);
+        {
+            let w = m.get_mut(&0x20_0000).unwrap();
+            (w.owned, w.base_offset, w.wrap_id) = (false, 0x4_0000, 77);
+            w.touched.store(true, Ordering::Relaxed);
+            w.last_used.store(90, Ordering::Relaxed);
+        }
+        let owned_id = m[&0x10_0000].wrap_id;
+        m[&0x10_0000].last_used.store(100, Ordering::Relaxed);
+        let mut text = String::new();
+        assert!(describe_in(&m, 0x11_ffff, 100, &mut text));
+        let kind = if m[&0x10_0000].owned { "wrap" } else { "section view wrap" };
+        let used = if m[&0x10_0000].touched.load(Ordering::Relaxed) { "handed to GPU work" } else { "never handed to GPU work" };
+        assert_eq!(text, format!("{kind} 0x100000+0x20000 (id {owned_id}, buffer offset 0x0, {used}, last 0 frames ago)"));
+        text.clear();
+        assert!(describe_in(&m, 0x20_0000, 100, &mut text));
+        assert_eq!(text, "section view wrap 0x200000+0x10000 (id 77, buffer offset 0x40000, handed to GPU work, last 10 frames ago)");
+        // Between wraps, before the first and past the last: nothing, and nothing written.
+        text.clear();
+        assert!(!describe_in(&m, 0x12_0000, 100, &mut text));
+        assert!(!describe_in(&m, 0xf_ffff, 100, &mut text));
+        assert!(!describe_in(&m, 0x21_0000, 100, &mut text));
+        assert!(!describe_in(&BTreeMap::new(), 0x10_0000, 100, &mut text));
+        assert!(text.is_empty());
+    }
+
+    #[test]
+    fn wrap_ages_split_at_60_300_and_1800_frames() {
+        let entries = [(0, 1), (60, 2), (61, 4), (300, 8), (301, 16), (1800, 32), (1801, 64), (u64::MAX, 128)];
+        assert_eq!(age_buckets(&entries), [3, 12, 48, 192]);
+        assert_eq!(age_buckets(&[]), [0; 4]);
+    }
 
     #[test]
     fn neighbours_of_an_unwrapped_address_are_the_closest_wraps_either_side() {
@@ -2068,6 +2849,44 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// `MACBOX_TARGETS_IN_TITLE`: views of one section mapped side by side
+    /// are one run of its buffer; another buffer, a gap or a jump in the
+    /// section ends the run.
+    #[test]
+    fn a_run_in_one_buffer_goes_on_through_views_that_continue_it() {
+        let view = |at: usize, len: usize, handle: u64, base_offset: usize| {
+            let mut w = map(&[(at, len, 0)]).remove(&at).unwrap();
+            (w.handle, w.base_offset, w.owned) = (handle, base_offset, false);
+            (at, w)
+        };
+        // Three views of section 7 one after another (bytes 0x4_0000 on),
+        // then one of the same section from elsewhere in it, then one of
+        // section 8, a gap, and a last view.
+        let m: BTreeMap<usize, Wrap> = [
+            view(0x10_0000, 0x1_0000, 7, 0x4_0000),
+            view(0x11_0000, 0x1_0000, 7, 0x5_0000),
+            view(0x12_0000, 0x2_0000, 7, 0x6_0000),
+            view(0x14_0000, 0x1_0000, 7, 0x20_0000),
+            view(0x15_0000, 0x1_0000, 8, 0x21_0000),
+            view(0x17_0000, 0x1_0000, 8, 0x22_0000),
+        ]
+        .into_iter()
+        .collect();
+        // Inside the first view, wanting less than is left of it: its own rest.
+        assert_eq!(run_in(&m, 0x10_8000, 0x1000), Some((7, 0x4_8000, 0x8000)));
+        assert!(!m[&0x11_0000].touched.load(Ordering::Relaxed), "views not needed are not marked");
+        // Wanting more: on through the views that continue it, no further than needed.
+        assert_eq!(run_in(&m, 0x10_8000, 0x1_0000), Some((7, 0x4_8000, 0x1_8000)));
+        assert_eq!(run_in(&m, 0x10_0000, 0x10_0000), Some((7, 0x4_0000, 0x4_0000)), "ends where the section jumps");
+        assert!(m[&0x12_0000].touched.load(Ordering::Relaxed) && !m[&0x14_0000].touched.load(Ordering::Relaxed));
+        assert_eq!(run_in(&m, 0x14_0000, 0x10_0000), Some((7, 0x20_0000, 0x1_0000)), "ends at another buffer");
+        assert_eq!(run_in(&m, 0x15_0000, 0x10_0000), Some((8, 0x21_0000, 0x1_0000)), "ends at a gap");
+        // No wrap holds the address.
+        assert_eq!(run_in(&m, 0x16_0000, 1), None);
+        assert_eq!(run_in(&m, 0x1000, 1), None);
+        assert_eq!(run_in(&BTreeMap::new(), 0x10_0000, 1), None);
     }
 
     #[test]
@@ -2310,8 +3129,24 @@ mod tests {
             (0x20_0000, 0x2000, true, 15),
             (0x30_0000, 0x2000, true, 195), // fresh (< min_age 180) -> keep
         ];
-        let picked = select_evictable_spans(&entries, 200, 180, 0x5000, 10, 64);
+        let picked = select_evictable_spans(&entries, 200, 180, 0x5000, 10, 64, &mut |_, _| false);
         assert_eq!(picked, vec![(0x1000, 0x2000), (0x3000, 0x1000), (0x10_0000, 0x2000), (0x20_0000, 0x2000)]);
+    }
+
+    #[test]
+    fn select_evictable_spans_pinned_spans_do_not_use_the_eviction_quota() {
+        // Enclosing fresh owned span, so the 300 spans below are subsumed by it.
+        let mut entries = vec![(0x1000, 0x100_0000, true, 199)];
+        // 300 old subsumed owned spans, all named by a live descriptor.
+        let pinned_range = 0x1100..=0x1000 + 300 * 0x100;
+        for i in 1..=300 {
+            entries.push((0x1000 + i * 0x100, 0x100, true, 10));
+        }
+        // One old standalone owned span; owned bytes exceed the limit only because of it.
+        entries.push((0x2000_0000, 0x2000, true, 10));
+        // Quota 64: before the fix the 300 pinned spans filled it and the cold span was never picked.
+        let picked = select_evictable_spans(&entries, 200, 180, 0x1000, 0, 64, &mut |s, _| pinned_range.contains(&s));
+        assert_eq!(picked, vec![(0x2000_0000, 0x2000)]);
     }
 
     #[test]

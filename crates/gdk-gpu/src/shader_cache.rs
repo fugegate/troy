@@ -132,15 +132,30 @@ fn rounds_on(locks: bool, var: Option<&str>) -> bool {
 }
 
 /// Whether compute shaders' biased samples run as scaled gradient samples:
-/// under Wine, whose D3DMetal ignores the bias there .
+/// under Wine with D3DMetal, which ignores the bias there. Not on the native
+/// Metal backend (upstream #110), whose own path takes the bias: there the
+/// gradients would come from derivatives that are meaningless in compute
+/// and wrong at cube edges (blocky, pixelated sampling).
 /// `MACBOX_BIAS_AS_GRADIENTS=0` or `1` overrides.
 fn bias_as_gradients() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("MACBOX_BIAS_AS_GRADIENTS").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => under_wine(),
+    *ON.get_or_init(|| {
+        #[cfg(windows)]
+        let metal = crate::metal::on();
+        #[cfg(not(windows))]
+        let metal = false;
+        bias_as_gradients_for(std::env::var("MACBOX_BIAS_AS_GRADIENTS").ok().as_deref(), under_wine(), metal)
     })
+}
+
+/// [`bias_as_gradients`] for the variable's `value`, under Wine or not, on
+/// the native Metal backend or not.
+fn bias_as_gradients_for(value: Option<&str>, wine: bool, metal: bool) -> bool {
+    match value {
+        Some("0") => false,
+        Some("1") => true,
+        _ => wine && !metal,
+    }
 }
 
 /// Whether translations take wave64 programs to run in 32-lane host waves:
@@ -394,6 +409,30 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
         options.uav_size_level0,
         options.halves_walk,
     );
+    // Exact translations before the halves' approximations
+    // (`MACBOX_HALVES_EXACT_FIRST`, `host_shader_with`), where those are on.
+    let key = if (options.halves_local || options.halves_shared_lds)
+        && options.host_wave32
+        && crate::mac_switches::halves_exact_first()
+    {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves exact first");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // Dual lanes (`MACBOX_HALVES_DUAL`), by level; off, nothing.
+    let key = match if options.host_wave32 { crate::mac_switches::halves_dual() } else { 0 } {
+        0 => key,
+        level => {
+            let mut h = blake3::Hasher::new();
+            h.update(&key);
+            h.update(b"halves dual");
+            h.update(&[level]);
+            *h.finalize().as_bytes()
+        }
+    };
     // And the Mac port's hand-over before half-local reads
     // (`MACBOX_HALVES_ACROSS=1`); off, it adds nothing.
     let key = if options.halves_across {
@@ -461,6 +500,28 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
         *h.finalize().as_bytes()
     } else {
         key
+    };
+    // And the listed walks as ray queries (`MACBOX_METAL_RT_NATIVE=1`,
+    // `gdk_shader::emit::sites_rt`, with its sub-switches); off, nothing.
+    let key = match gdk_shader::emit::sites_rt::cache_salt() {
+        Some(salt) => {
+            let mut h = blake3::Hasher::new();
+            h.update(&key);
+            h.update(&salt);
+            *h.finalize().as_bytes()
+        }
+        None => key,
+    };
+    // And lane reads answered from carried lanes turned off
+    // (`MACBOX_LANE_SLOTS=0`); on (the default), nothing.
+    let key = match gdk_shader::emit::lane_slots_salt() {
+        Some(salt) => {
+            let mut h = blake3::Hasher::new();
+            h.update(&key);
+            h.update(salt);
+            *h.finalize().as_bytes()
+        }
+        None => key,
     };
     // And the whole-wave walk and first-lane hand-over
     // (`MACBOX_HALVES_WHOLE_WAVE=1`); off, it adds nothing.
@@ -562,6 +623,15 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And the native MSL backend (`MACBOX_SHADER_BACKEND=msl`); off, nothing.
+    let key = if options.msl {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"msl backend 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the first lane handed over at one barrier
     // (`MACBOX_HALVES_FAST_FIRST=1`); off, nothing.
     let key = if options.halves_fast_first {
@@ -628,6 +698,13 @@ pub(crate) fn exact_options(thread_counts: bool) -> gdk_shader::emit::Options {
     }
 }
 
+thread_local! {
+    /// Which way the last translation this thread made went (`host_shader_with`):
+    /// "plain", "dual" (`MACBOX_HALVES_DUAL`), or as asked, approximations
+    /// allowed. Read for the translation log; a cache hit sets nothing.
+    pub(crate) static LAST_PATH: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
 pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
     // Writes through views mark their pages: copy-backs compare only those
     // (`crate::shadow::copy_back_marks`).
@@ -666,8 +743,12 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         lds_rounds: crate::mac_switches::lds_rounds(),
         descriptor_as_data: descriptor_as_data(),
         halves_whole_wave: crate::mac_switches::whole_wave(),
+        // Per translation (`host_shader_with`, `MACBOX_HALVES_DUAL`).
+        halves_dual: false,
         // Per program (`host_shader_with`, `MACBOX_HALVES_WHOLE_WAVE_LDS`).
         halves_whole_wave_no_lds: false,
+        // Off until its switch and cache key are wired (`MACBOX_HALVES_GROUP_SKIP`).
+        halves_group_skip: false,
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
         frame_seconds_at: None,
@@ -684,6 +765,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         no_write_marks: !crate::marks::write_marks(),
         host_read_marks: crate::marks::host_on(),
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
+        msl: crate::msl_backend::on(),
     }
 }
 
@@ -707,8 +789,53 @@ pub(crate) fn host_shader_with(
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
-    let translate =
-        |c: &[u8]| gdk_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
+    // The halves' approximations, if a list leaves this program out
+    // (`MACBOX_HALVES_LOCAL_DENY`); the cache keys on both bits.
+    if !crate::mac_switches::halves_local_for(container) {
+        options.halves_local = false;
+        options.halves_shared_lds = false;
+    }
+    // Exact first (`MACBOX_HALVES_EXACT_FIRST`): the approximations only
+    // where the program does not translate without them.
+    let exact_first = (options.halves_local || options.halves_shared_lds)
+        && options.host_wave32
+        && crate::mac_switches::halves_exact_first();
+    // Dual lanes (`MACBOX_HALVES_DUAL`): 2 first, wherever they take the
+    // program; 1 after an exact translation without them, before the
+    // approximations.
+    let dual = if options.host_wave32 { crate::mac_switches::halves_dual() } else { 0 };
+    let translate = |c: &[u8]| {
+        LAST_PATH.with(|p| p.set("plain"));
+        let plain = gdk_shader::emit::Options {
+            halves_local: false,
+            halves_shared_lds: false,
+            halves_dual: false,
+            ..options
+        };
+        let with_dual = gdk_shader::emit::Options {
+            halves_dual: true,
+            ..plain
+        };
+        if dual == 2
+            && let Ok(made) = gdk_shader::emit::translate_with(c, with_dual)
+        {
+            LAST_PATH.with(|p| p.set("dual"));
+            return Ok(made);
+        }
+        if exact_first || dual == 1 {
+            if let Ok(made) = gdk_shader::emit::translate_with(c, plain) {
+                return Ok(made);
+            }
+            if dual == 1
+                && let Ok(made) = gdk_shader::emit::translate_with(c, with_dual)
+            {
+                LAST_PATH.with(|p| p.set("dual"));
+                return Ok(made);
+            }
+        }
+        LAST_PATH.with(|p| p.set(if options.halves_local || options.halves_shared_lds { "as asked (approximations allowed)" } else { "plain" }));
+        gdk_shader::emit::translate_with(c, options).map_err(|e| e.to_string())
+    };
     let build = translation_build(options);
     match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
@@ -1197,6 +1324,18 @@ fn decode_linked(bytes: &[u8]) -> Option<Result<(HostShader, Option<HostShader>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Biased compute samples become gradient samples under D3DMetal only:
+    /// not on the native Metal backend, not off Wine; the variable wins.
+    #[test]
+    fn bias_becomes_gradients_under_d3dmetal_only() {
+        assert!(bias_as_gradients_for(None, true, false));
+        assert!(!bias_as_gradients_for(None, true, true));
+        assert!(!bias_as_gradients_for(None, false, false));
+        assert!(bias_as_gradients_for(Some("1"), true, true));
+        assert!(!bias_as_gradients_for(Some("0"), true, false));
+        assert!(!bias_as_gradients_for(Some("garbage"), true, true));
+    }
 
     /// The rounds are on wherever the locks are, `MACBOX_ATOMIC_LOCK_ROUNDS=0`
     /// turns them off, and without the locks there are none .

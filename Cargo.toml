@@ -37,11 +37,18 @@ windows-core = "0.62.2"
 blake3 = "1.8.7"
 memchr = "2.8.3"
 miniz_oxide = "0.9.1"
+# Zlib inflation of the streaming reads (`gdk_hle::modules::inflate`): C built
+# by `cc`, a little over twice miniz_oxide's speed; miniz_oxide stays the
+# fallback and the encoder.
+libdeflater = "1.27.0"
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 rayon = "1.12"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# Per-thread-heap global allocator of gdk-run (MIT; Microsoft's mimalloc, no
+# malloc override): `MACBOX_MIMALLOC=0` keeps the system heap.
+mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

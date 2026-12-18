@@ -182,7 +182,12 @@ fn values_with(x: &Parts, ctx: &ValuesCtx, joins: &[&Phi]) -> Set<Value> {
 /// Whether the branch block `b` ends in is taken the same way by every
 /// thread of a group: on SCC, a group value, and a uniform branch in the
 /// per-lane form too.
-fn decided(x: &Parts, same: &Set<Value>, b: usize) -> bool {
+fn decided(x: &Parts, same: &Set<Value>, b: usize, group: &[bool]) -> bool {
+    // Mac (`emit::Options::halves_group_skip`): a branch lowered so that
+    // the whole group takes it together (`lockstep::Plan::decided`).
+    if group.get(b).copied().unwrap_or(false) {
+        return true;
+    }
     let uniform = match x.st.exits[b] {
         LaneExit::Branch { when, .. } => {
             let atoms = x.st.bools.support(when);
@@ -226,8 +231,10 @@ pub(super) struct Together {
     pub looped: Vec<bool>,
 }
 
-/// The blocks a thread group runs together (the module notes).
-pub(super) fn blocks(x: &Parts) -> Together {
+/// The blocks a thread group runs together (the module notes); the
+/// branch blocks of `group` are taken as decided for the group
+/// (`lockstep::Plan::decided`).
+pub(super) fn blocks(x: &Parts, group: &[bool]) -> Together {
     let p = x.p;
     let n = p.blocks.len();
     if p.blocks.iter().any(|b| b.exit == Exit::Indirect) {
@@ -360,7 +367,7 @@ pub(super) fn blocks(x: &Parts) -> Together {
         let same = values(x, &ctx, &together);
         let mut next = vec![true; n];
         for (k, &d) in branches.iter().enumerate() {
-            if decided(x, &same, d) {
+            if decided(x, &same, d, group) {
                 continue;
             }
             for &b in &round[k] {

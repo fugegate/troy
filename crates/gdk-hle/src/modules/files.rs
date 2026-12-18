@@ -551,10 +551,7 @@ pub extern "system" fn ReadFile(
     // destination is guarded again; the title still sees the pending
     // result, and its event or completion port is signalled as before.
     if done == 0 && error == ERROR_IO_PENDING && !overlapped.is_null() && gdk_gpu::fault_tracking() {
-        let mut n = 0u32;
-        host!("kernel32.dll", "GetOverlappedResult": extern "system" fn(*mut c_void, *mut c_void, *mut u32, i32) -> i32)(
-            file, overlapped, &mut n, 1,
-        );
+        wait_for_read(overlapped);
     }
     drop(writing);
     if done == 0 && error != ERROR_IO_PENDING {
@@ -566,6 +563,30 @@ pub extern "system" fn ReadFile(
     // SAFETY: sets the thread's last error.
     unsafe { SetLastError(error) };
     done
+}
+
+/// Waits for an overlapped read to finish by watching its status
+/// (`OVERLAPPED.Internal`), never the title's event: a waiting
+/// `GetOverlappedResult` waits on `hEvent`, and when that event is
+/// auto-reset the wait takes the completion's signal, so the title's own
+/// wait for it later never wakes (a load that pauses until something else
+/// sets the event, or for good). Wine finishes most reads of regular
+/// files before `ReadFile` returns, so this rarely loops.
+fn wait_for_read(overlapped: *mut c_void) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const STATUS_PENDING: u32 = 0x103;
+    // SAFETY: `Internal` is the OVERLAPPED's first field, pointer-sized and
+    // aligned; the kernel writes it with release ordering when the read ends.
+    let status = unsafe { &*overlapped.cast::<AtomicUsize>() };
+    let mut spins = 0u32;
+    while status.load(Ordering::Acquire) as u32 == STATUS_PENDING {
+        spins += 1;
+        if spins < 64 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 }
 
 /// A `ReadFile` the host failed (not one still in flight): logged the first
@@ -848,6 +869,98 @@ mod tests {
         assert_ne!(waited, 0);
         assert_eq!(n as usize, data.len());
         assert!(out == data);
+    }
+
+    /// End of file with an OVERLAPPED, as Windows documents it: a read that
+    /// starts before the end finishes with the bytes up to it, and one that
+    /// starts at the end fails with ERROR_HANDLE_EOF (38), now or when its
+    /// result is taken. Titles that read a fixed-size block past a short
+    /// file see that error and go on; it is not ours to hide.
+    #[test]
+    fn overlapped_reads_at_end_of_file_report_handle_eof() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError};
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+        let get_result = host!("kernel32.dll", "GetOverlappedResult": extern "system" fn(*mut c_void, *mut c_void, *mut u32, i32) -> i32);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.bin");
+        let data: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        // (handle flags, offset, length) -> Ok(bytes) or Err(last error).
+        let read = |flags: u32, offset: u64, len: u32| -> Result<u32, u32> {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(&path)
+                .unwrap();
+            let handle = file.as_raw_handle().cast();
+            let mut out = vec![0u8; len as usize];
+            // OVERLAPPED: Internal, InternalHigh, Offset/OffsetHigh, hEvent.
+            let mut ov = [0u64; 4];
+            ov[2] = offset;
+            let ok = ReadFile(handle, out.as_mut_ptr(), len, std::ptr::null_mut(), (&raw mut ov).cast());
+            // SAFETY: a plain query of the thread's last error.
+            let error = unsafe { GetLastError() };
+            if ok == 0 && error != ERROR_IO_PENDING {
+                return Err(error);
+            }
+            let mut n = 0;
+            if get_result(handle, (&raw mut ov).cast(), &mut n, 1) == 0 {
+                // SAFETY: as above.
+                return Err(unsafe { GetLastError() });
+            }
+            assert_eq!(out[..n as usize], data[offset as usize..][..n as usize]);
+            Ok(n)
+        };
+        for flags in [FILE_FLAG_OVERLAPPED, 0] {
+            assert_eq!(read(flags, 600, 800), Ok(400), "flags {flags:#x}: across the end");
+            assert_eq!(read(flags, 1000, 800), Err(ERROR_HANDLE_EOF), "flags {flags:#x}: at the end");
+            assert_eq!(read(flags, 4000, 16), Err(ERROR_HANDLE_EOF), "flags {flags:#x}: past the end");
+        }
+    }
+
+    /// Waiting for an overlapped read leaves the title's auto-reset event
+    /// signalled for the title's own wait.
+    #[test]
+    fn waiting_for_a_read_leaves_the_titles_event_set() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GetLastError, WAIT_OBJECT_0};
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        let host_read = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.bin");
+        let data: Vec<u8> = (0..1u32 << 20).map(|i| (i * 7) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(&path)
+            .unwrap();
+        let handle = file.as_raw_handle().cast();
+        for offset in [0u64, 4096, 512 << 10] {
+            // SAFETY: an unnamed auto-reset event, initially clear.
+            let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+            assert!(!event.is_null());
+            let mut out = vec![0u8; 256 << 10];
+            // OVERLAPPED: Internal, InternalHigh, Offset/OffsetHigh, hEvent.
+            let mut ov = [0u64; 4];
+            ov[2] = offset;
+            ov[3] = event as u64;
+            let ok = host_read(handle, out.as_mut_ptr(), out.len() as u32, std::ptr::null_mut(), (&raw mut ov).cast());
+            // SAFETY: a plain query of the thread's last error.
+            assert!(ok != 0 || unsafe { GetLastError() } == ERROR_IO_PENDING);
+            wait_for_read((&raw mut ov).cast());
+            assert_eq!(ov[0] as u32, 0, "offset {offset}: the read succeeded");
+            assert_eq!(out[..], data[offset as usize..][..out.len()]);
+            // SAFETY: our event; a zero timeout only polls it.
+            let left = unsafe { WaitForSingleObject(event, 0) };
+            assert_eq!(left, WAIT_OBJECT_0, "offset {offset}: the event is still set for the title");
+            // SAFETY: our event, closed once.
+            unsafe { CloseHandle(event) };
+        }
     }
 
     fn text(v: &[u16]) -> String {

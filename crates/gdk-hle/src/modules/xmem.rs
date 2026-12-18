@@ -105,6 +105,21 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// XMem flags' processor bits of memory only the CPU reaches.
+const CPU_ONLY: u64 = 1;
+/// The console's GPU access bits of a protection, and the one that denies
+/// the GPU access (`PAGE_GRAPHICS_NOACCESS`).
+const GRAPHICS_PROTECTION: u32 = 0x7_f800;
+const GRAPHICS_NOACCESS: u32 = 0x800;
+
+/// mac: whether a commit with XMem `flags` and protection `asked` (as the
+/// title asked, console bits included) is memory the console's GPU cannot
+/// reach, which Metal need not wire until GPU work looks it up
+/// (`gdk_gpu::title_memory_committed_cpu_only`).
+fn cpu_only(flags: u64, asked: u32) -> bool {
+    flags & GRAPHICS == CPU_ONLY || asked & GRAPHICS_PROTECTION == GRAPHICS_NOACCESS
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -228,7 +243,11 @@ pub extern "system" fn XMemVirtualAlloc(
         gdk_gpu::metal_physical_reserved(at as usize, size);
     }
     if !at.is_null() && !placeholder && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
-        gdk_gpu::title_memory_committed(at as usize, size);
+        if cpu_only(flags, asked) {
+            gdk_gpu::title_memory_committed_cpu_only(at as usize, size);
+        } else {
+            gdk_gpu::title_memory_committed(at as usize, size);
+        }
     }
     if !at.is_null() && aliasing {
         let eligible = kind & MEM_COMMIT != 0
@@ -453,6 +472,9 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+mod map_stats;
+mod page_times;
+
 struct Section {
     /// Pagefile section handle (`0` if creation failed), initialized lazily on
     /// Metal so direct-mapped reservations never allocate unused Wine sections.
@@ -577,6 +599,8 @@ struct Physical {
     /// Metal serial that must complete before an unmapped physical slice
     /// `(section_ptr, page_index)` is remapped or overwritten by DirectStorage.
     unmapped_until: HashMap<(usize, usize), u64>,
+    /// `MACBOX_PHYSICAL_MAP_STATS=1`: how much of each section is mapped.
+    map_stats: Option<map_stats::MapStats>,
 }
 
 /// The first page number given out; 0 stays unused.
@@ -744,6 +768,9 @@ thread_local! {
 }
 
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
+    // Crash reports say what is known of the addresses a fault involves.
+    gdk_loader::note_addresses_with(describe_address);
+    gdk_loader::note_addresses_with(gdk_gpu::metal_describe_address);
     Mutex::new(Physical {
         // Page numbers are opaque to titles; 0 stays unused.
         next_page: FIRST_PAGE,
@@ -753,6 +780,48 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
 
 fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// For a crash report (`gdk_loader::note_addresses_with`): when the page
+/// holding `address` last had physical pages mapped to it or taken from
+/// it, and the view it is in now; whether anything is known. Runs on a
+/// thread stopped in an exception, which may hold [`PHYSICAL`]: it never
+/// waits for it (it says `views busy` instead) and takes nothing from the
+/// heap.
+fn describe_address(address: usize, out: &mut dyn std::fmt::Write) -> bool {
+    let Some((change, ago)) = page_times::last(address) else {
+        return false;
+    };
+    let _ = write!(out, "physical pages {} {}.{:03} s ago", change.as_str(), ago / 1000, ago % 1000);
+    // A change was noted, so `PHYSICAL` exists: this starts nothing.
+    let physical = match PHYSICAL.try_lock() {
+        Ok(physical) => physical,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _ = out.write_str(", views busy");
+            return true;
+        }
+    };
+    let _ = describe_view(&physical, address, out);
+    true
+}
+
+/// The view holding `address` now, or that none does.
+fn describe_view(physical: &Physical, address: usize, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
+    let view = physical.views.range(..=address).next_back().filter(|&(&at, &(len, _))| address - at < len);
+    match view {
+        Some((&at, (len, slice))) => {
+            let section = if slice.section.metal.is_some() {
+                "Metal buffer"
+            } else if slice.section.shared.is_some() {
+                "shared heap"
+            } else {
+                "file"
+            };
+            write!(out, ", now in view {at:#x}+{len:#x} at page {} of a {section} section", slice.index)
+        }
+        None => out.write_str(", now in no view"),
+    }
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -1541,6 +1610,13 @@ fn map_with_batch(
     // mac: stage 2's counts of pages at two or more addresses, if kept.
     let (counting, mut twice) = (gdk_gpu::physical_counts(), [0; 2]);
     let mut local_aliased: Vec<(usize, Vec<usize>)> = Vec::new();
+    if map_stats::on() {
+        let stats = physical.map_stats.get_or_insert_with(Default::default);
+        let (section, pages) = (Arc::as_ptr(&slice.section) as usize, slice.section.size / PAGE);
+        for k in 0..len / PAGE {
+            stats.mapped(section, pages, slice.index + k);
+        }
+    }
     for k in 0..len / PAGE {
         let shown = physical.shown.entry(slice.key(k)).or_default();
         if !shown.is_empty() {
@@ -1574,6 +1650,12 @@ fn map_with_batch(
         gdk_gpu::alias_physical_mapped(base, len, heap, slice.index as u32);
     }
     physical.views.insert(base, (len, slice));
+    page_times::note(base, len, page_times::Change::Mapped);
+    if let Some(stats) = physical.map_stats.as_mut()
+        && stats.due(std::time::Instant::now())
+    {
+        map_stats::log(&stats.report(physical.shown.keys().copied()));
+    }
     true
 }
 
@@ -1758,6 +1840,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
             let lo = at.max(base);
             let hi = (at + size).min(end);
             let wait_serial = batch_wait_serial;
+            let change = if detach { page_times::Change::Detached } else { page_times::Change::Unmapped };
+            page_times::note(lo, hi.saturating_sub(lo), change);
             gdk_gpu::physical_unmapped(at);
             let (counting, mut twice) = (gdk_gpu::physical_counts(), [0; 2]);
             for page in (lo..hi).step_by(PAGE) {
@@ -1847,6 +1931,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
         if let Some(serial) = wait_serial {
             max_wait_serial = max_wait_serial.max(serial);
         }
+        // The whole view goes; what of it lies outside is mapped again below.
+        page_times::note(at, size, page_times::Change::Unmapped);
         gdk_gpu::physical_unmapped(at);
         // mac: stage 2's GPU side (`=gpu`); the remnants are mapped again below.
         if gdk_gpu::physical_gpu_mode() {
@@ -1942,15 +2028,98 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = gdk_gpu::console::current().title_memory();
+    let title_limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
+    let title_used = if title_used_from_commit() {
+        committed_bytes()
+    } else {
+        counters.PagefileUsage
+    };
+    log_working_set(title_limit, title_used, counters.PagefileUsage);
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit,
+        title_used,
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };
     1
+}
+
+/// `MACBOX_XMEM_TITLE_USED=commit`: the title's used memory in
+/// [`XMemGetWorkingSetStatistics`] is the committed memory of our address
+/// space ([`committed_bytes`]) instead of the process counters'
+/// `PagefileUsage`. Under Wine on macOS `PagefileUsage` is the Mach task's
+/// virtual size, which counts reservations and the system's shared regions:
+/// about 41 GB in an empty process, so a title on a 7.6 GB Series S budget
+/// always reads itself as several times over its budget. Off by default
+/// until a game run confirms the title's streaming follows it.
+fn title_used_from_commit() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var("MACBOX_XMEM_TITLE_USED").as_deref() == Ok("commit");
+        tracing::info!(on, "MACBOX_XMEM_TITLE_USED=commit: title used memory from committed pages");
+        on
+    });
+    *ON
+}
+
+/// Committed bytes of every region of our address space (private, mapped
+/// and image), refreshed once a second by a background thread: the walk
+/// takes one VirtualQuery a region, too slow for a title that polls.
+fn committed_bytes() -> usize {
+    static COMMITTED: AtomicUsize = AtomicUsize::new(0);
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        COMMITTED.store(walk_committed(), Ordering::Relaxed);
+        let _ = std::thread::Builder::new().name("xmem-commit".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            COMMITTED.store(walk_committed(), Ordering::Relaxed);
+        });
+    });
+    COMMITTED.load(Ordering::Relaxed)
+}
+
+fn walk_committed() -> usize {
+    // SAFETY: the pseudo handle of our own process.
+    let process = unsafe { GetCurrentProcess() };
+    let (mut at, mut total) = (0usize, 0usize);
+    loop {
+        // SAFETY: a zeroed plain structure.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: our own process; the structure is sized.
+        if unsafe { VirtualQueryEx(process, at as *const c_void, &mut m, size_of_val(&m)) } == 0 {
+            break;
+        }
+        if m.State == MEM_COMMIT {
+            total += m.RegionSize;
+        }
+        let next = (m.BaseAddress as usize).wrapping_add(m.RegionSize);
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    total
+}
+
+/// Logs what [`XMemGetWorkingSetStatistics`] answers: the first call, then
+/// at most once a minute, with the call count.
+fn log_working_set(limit: usize, used: usize, pagefile: usize) {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed().as_secs() < 60) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    tracing::info!(
+        calls,
+        limit_mb = limit >> 20,
+        used_mb = used >> 20,
+        pagefile_mb = pagefile >> 20,
+        "XMemGetWorkingSetStatistics"
+    );
 }
 
 /// Hands title memory (standard, in 2 MiB pages) to the system. The other
@@ -2065,6 +2234,21 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_memory_the_console_gpu_cannot_reach_is_cpu_only() {
+        // XMem flags: 1 CPU only, 2 GPU only, 3 both.
+        assert!(cpu_only(1, PAGE_READWRITE));
+        assert!(!cpu_only(3, PAGE_READWRITE));
+        assert!(!cpu_only(2, PAGE_READWRITE));
+        assert!(!cpu_only(0, PAGE_READWRITE));
+        // Graphics no-access alone, whatever the flags; any GPU access bit wins.
+        assert!(cpu_only(3, PAGE_READWRITE | GRAPHICS_NOACCESS));
+        assert!(!cpu_only(3, PAGE_READWRITE | 0x2000));
+        assert!(!cpu_only(3, PAGE_READWRITE | GRAPHICS_NOACCESS | 0x1000));
+        // Other bits of the flags (address field, 32-bit) do not matter.
+        assert!(cpu_only(1 | ADDRESS_32BIT | 5 << 12, PAGE_READWRITE));
+    }
 
     #[test]
     fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {
@@ -2272,6 +2456,24 @@ mod tests {
         assert!((p as usize) + (16 << 30) <= 1 << 40, "{p:p}");
         // SAFETY: our own reservation.
         assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+    }
+
+    /// The committed-memory walk sees a commit and leaves out a
+    /// reservation, unlike Wine's `PagefileUsage` on macOS.
+    #[test]
+    fn committed_walk_counts_commits_not_reservations() {
+        let before = walk_committed();
+        // SAFETY: a fresh reservation of our own.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 4 << 30, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!p.is_null());
+        let reserved = walk_committed();
+        // SAFETY: inside our reservation.
+        assert!(!unsafe { VirtualAlloc(p, 64 * MIB, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        let committed = walk_committed();
+        // SAFETY: our own reservation.
+        assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+        assert!(reserved < before + 2048 * MIB, "{before} {reserved}");
+        assert!(committed >= reserved + 60 * MIB, "{reserved} {committed}");
     }
 
     #[test]

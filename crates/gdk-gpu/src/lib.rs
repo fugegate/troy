@@ -82,6 +82,10 @@ mod placed_read;
 pub mod frame;
 #[cfg(any(windows, test))]
 mod hold;
+// mac: the Metal path's GPU-lifetime rules (frees vs serials, frames in
+// flight); plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod gpu_lifetime;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
@@ -93,7 +97,22 @@ mod list_bench;
 mod memory;
 #[cfg(windows)]
 pub(crate) mod metal;
+
+/// mac (`MACBOX_METAL_RT_NATIVE=1`, `metal::rt_builder`): our function for
+/// the title's BVH builder library's export `symbol`, resolved to
+/// `original`; `None` when it is not watched (and without the switch).
+#[cfg(windows)]
+pub fn hook_bvh_builder_symbol(symbol: &str, original: usize) -> Option<usize> {
+    metal::rt_builder::hook_symbol(symbol, original)
+}
+
+/// Not Windows: nothing is watched.
+#[cfg(not(windows))]
+pub fn hook_bvh_builder_symbol(_symbol: &str, _original: usize) -> Option<usize> {
+    None
+}
 pub mod object;
+pub mod package;
 pub mod pipeline;
 #[cfg(windows)]
 mod placement;
@@ -122,6 +141,9 @@ pub mod root;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+/// mac, title-specific (`MACBOX_SHADER_REPLACE`): compiled shaders of our own
+/// in place of chosen programs' translations.
+pub mod shader_replace;
 #[cfg(windows)]
 mod shadow;
 #[cfg(any(windows, test))]
@@ -155,13 +177,23 @@ mod nmt_pages;
 // their line; plain std, so its tests run everywhere.
 mod prep_cut;
 mod mac_switches;
+/// Mac: the native MSL backend's switches (`MACBOX_SHADER_BACKEND=msl`).
+mod msl_backend;
 // mac (prep115): the read and write marks' switches (`MACBOX_READ_MARKS`,
 // `MACBOX_WRITE_MARKS`) and the read marks the host sets; plain std, so
 // its tests run everywhere.
 #[cfg(any(windows, test))]
 mod marks;
+// mac: `MACBOX_METAL_DUMP_PROGRAM`; its parsing and index format are plain
+// std, so their tests run everywhere.
+#[cfg(any(windows, test))]
+mod metal_dump;
 mod memory_kinds;
 mod sync_census;
+// mac: GPU timestamps the title reads (`MACBOX_GPU_TIMESTAMPS`).
+mod gpu_time;
+// mac (single-title fork): `MACBOX_MACHINE_PROFILE=auto`.
+pub mod machine;
 mod switch;
 #[cfg(windows)]
 mod tdr;
@@ -225,6 +257,38 @@ pub use alias::{
 #[cfg(windows)]
 pub use alias::{MetalPhysicalHeap, PhysicalHeap, metal_detach_view, metal_physical_heaps, physical_heap};
 
+/// macOS port: mouse look's native capture through the Metal bridge
+/// (gdk-hle's gameinput_mouse.rs, `MACBOX_MOUSE_LOOK`).
+#[cfg(windows)]
+pub use metal::mac_input::{MacMouse, poll as mac_mouse_poll};
+
+/// mac (`MACBOX_BCPACK_HELPER=1`): unpacks BCPack `src` (BC number `bc`)
+/// into `dst` in a native helper process; false when it did not (the
+/// switch off, no helper, a stream it refuses), and the caller decodes.
+#[cfg(windows)]
+pub fn bcpack_native(bc: u8, src: &[u8], dst: &mut [u8]) -> bool {
+    metal::bcpack::decode(bc, src, dst)
+}
+
+/// Not Windows: no helper.
+#[cfg(not(windows))]
+pub fn bcpack_native(_bc: u8, _src: &[u8], _dst: &mut [u8]) -> bool {
+    false
+}
+
+/// mac: requests [`bcpack_native`] decoded and left to the caller, since
+/// the start.
+#[cfg(windows)]
+pub fn bcpack_native_counts() -> (u64, u64) {
+    metal::bcpack::counts()
+}
+
+/// Not Windows: none.
+#[cfg(not(windows))]
+pub fn bcpack_native_counts() -> (u64, u64) {
+    (0, 0)
+}
+
 /// Registers a direct-mapped Metal physical-page reservation `[base, base + len)`
 /// with the write watch so vetting needs no `VirtualQuery` syscalls.
 #[cfg(windows)]
@@ -252,11 +316,22 @@ pub fn title_memory_committed(at: usize, len: usize) {
     }
 }
 
+/// mac: like [`title_memory_committed`] for memory the console's GPU cannot
+/// reach (XMem CPU-only, or graphics no-access): wrapped once GPU work
+/// looks it up (`MACBOX_METAL_LAZY_CPU_WRAPS=1`), else at once.
+#[cfg(windows)]
+pub fn title_memory_committed_cpu_only(at: usize, len: usize) {
+    if metal::on() && at != 0 {
+        metal::memory::defer_wrap(at, len);
+    }
+}
+
 /// Unwraps title memory `[at, at + len)` before it is freed or unmapped under Metal.
 #[cfg(windows)]
 pub fn metal_memory_unmapping(at: usize, len: usize) {
     if metal::on() && at != 0 {
         metal::memory::unwrap(at, len);
+        metal::texture::placed_unmapped(&[(at, len)]);
     }
 }
 
@@ -264,6 +339,7 @@ pub fn metal_memory_unmapping(at: usize, len: usize) {
 #[cfg(windows)]
 pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
     if metal::on() && at != 0 {
+        metal::texture::placed_unmapped(&[(at, len)]);
         metal::memory::unwrap_deferred(at, len)
     } else {
         None
@@ -274,10 +350,22 @@ pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
 #[cfg(windows)]
 pub fn metal_memory_unmapping_physical_batch(ranges: &[(usize, usize)]) -> Option<u64> {
     if metal::on() && !ranges.is_empty() {
+        metal::texture::placed_unmapped(ranges);
         metal::memory::unwrap_deferred_batch(ranges)
     } else {
         None
     }
+}
+
+/// For a crash report: what the Metal backend's wraps know about title
+/// address `address`, written to `out`; whether they know anything. Never
+/// waits for a lock and takes nothing from the heap (see
+/// `gdk_loader::note_addresses_with`).
+#[cfg(windows)]
+pub fn metal_describe_address(address: usize, out: &mut dyn std::fmt::Write) -> bool {
+    // Not `metal::on()`: its first call reads the environment and logs.
+    // With Metal off there are no wraps, and nothing is said.
+    metal::memory::describe_address(address, out)
 }
 
 /// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).

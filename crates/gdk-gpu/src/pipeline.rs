@@ -208,6 +208,12 @@ impl Shader {
         })
     }
 
+    /// An empty shader named by `full` (tests of what names pipelines).
+    #[cfg(all(test, windows))]
+    pub(crate) fn for_test_hash(stage: &'static str, full: [u8; 32]) -> Arc<Shader> {
+        Arc::new(Shader { full_hash: full, ..Shader::new(stage, b"") })
+    }
+
     #[cfg(all(test, windows))]
     pub(crate) fn for_test(stage: &'static str, translated: Translated) -> Arc<Shader> {
         let shader = Shader::new(stage, b"");
@@ -263,14 +269,41 @@ impl Shader {
         self.translated
             .get_or_init(|| {
                 let (started, cpu) = (std::time::Instant::now(), thread_cpu());
+                let mut console_group = None;
                 let (done, cached) = {
                     let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
                     self.reload_container(&mut container);
                     let _ = gdk_shader::emit::code_table_loads();
                     let _ = gdk_shader::emit::halves_order_sites();
                     let done = translate(&container, self.options);
+                    // mac (`MACBOX_SHADER_SAVE`): the container too, every
+                    // form, for offline translation of other ways.
+                    if done.0.is_ok() {
+                        let form = if self.options.is_some_and(|o| o.thread_counts) { "compute-threads" } else { self.stage };
+                        crate::shader_replace::save_container(&self.hash, form, &container);
+                    }
+                    if self.stage == "compute" {
+                        console_group = builder::group_size(&container);
+                    }
+                    // For the pipeline book (`book`): a later process makes
+                    // this run's pipelines again from their containers.
+                    if self.options.is_none() && done.0.is_ok() {
+                        book::keep_container(&self.full_hash, &container);
+                    }
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
+                    // mac, title-specific (`MACBOX_SHADER_REPLACE`): a
+                    // compiled shader of our own for this program's Metal
+                    // pipelines in place of its translation, whose
+                    // interface stays. Not for the forms translated with
+                    // options of their own (the BVH builder's, the ones
+                    // counted in threads).
+                    if self.options.is_none()
+                        && let Ok(t) = &done.0
+                    {
+                        crate::shader_replace::save(&self.hash, self.stage, &t.host);
+                        crate::shader_replace::apply(&self.hash, self.stage, &t.host);
+                    }
                     // After the translation, not before: if it panics, the
                     // bytes are still there for the next try.
                     let keep = link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
@@ -289,14 +322,30 @@ impl Shader {
                     done
                 };
                 let ms = started.elapsed().as_millis() as u64;
+                TRANSLATE_US.fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
                 let (user_ms, kernel_ms) = thread_cpu_since(cpu);
                 match &done {
                     Ok(t) => {
+                        // Which way it was made: a compute program of dual lanes
+                        // declares half the console's threads (also from the
+                        // cache); otherwise what this translation took.
+                        let halved = self.stage == "compute"
+                            && gdk_shader::emit::host_threads(&t.host.dxil)
+                                .zip(console_group)
+                                .is_some_and(|(h, c)| 2 * h.iter().product::<u32>() == c.iter().product::<u32>());
+                        let path = if halved {
+                            "dual"
+                        } else if cached {
+                            "cached (plain or as asked)"
+                        } else {
+                            crate::shader_cache::LAST_PATH.with(|p| p.get())
+                        };
                         tracing::info!(
                             stage = self.stage,
                             hash = %self.hash,
                             user_data = t.host.user_data.len(),
                             samplers = t.host.samplers.len(),
+                            path,
                             cached,
                             ms,
                             user_ms,
@@ -825,6 +874,37 @@ pub(crate) fn take_pending_skips() -> u64 {
     make::take_pending_skips()
 }
 
+/// Draws and dispatches that waited for a pipeline to be made: how many,
+/// the total and the longest wait (microseconds), since the start.
+#[cfg(windows)]
+pub(crate) fn draw_wait_stats() -> (u64, u64, u64) {
+    make::draw_wait_stats()
+}
+
+/// Pipeline workers started (not counting the screen-pass workers), and of
+/// those the ones that only make pipelines a draw is waiting for.
+#[cfg(windows)]
+pub(crate) fn pipeline_workers() -> (u64, u64) {
+    make::workers()
+}
+
+/// Time spent translating shaders (on whichever thread first needed each),
+/// microseconds since the start.
+#[cfg(windows)]
+static TRANSLATE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn translate_us() -> u64 {
+    TRANSLATE_US.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Worker time making pipelines (microseconds, since the start) and the
+/// pipelines queued for draws waiting now and for early starts.
+#[cfg(windows)]
+pub(crate) fn make_stats() -> (u64, u64, u64) {
+    make::make_stats()
+}
+
 /// Pipeline backlog for callers outside the GPU layer: the frame line's
 /// "being made" count, one atomic load.
 #[cfg(windows)]
@@ -1228,6 +1308,16 @@ pub(crate) mod metal;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod book;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod gate;
+#[cfg(windows)]
+pub mod package;
+#[cfg(windows)]
+pub mod precompile;
 #[cfg(windows)]
 pub(crate) mod no_depth_write;
 #[cfg(any(windows, test))]
@@ -1247,13 +1337,16 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
             let _ = SPILL_DIR.set(spill);
         }
     }
+    book::use_dir(dir.clone());
     library::use_pipeline_cache(dir);
 }
 
-/// Saves the pipeline cache now if anything was added (at the end of a run).
+/// Saves the pipeline cache now if anything was added (at the end of a run),
+/// and writes the Metal archives' queued pipelines (waiting at most 5 s).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     library::save(true);
+    make::flush_archives(std::time::Duration::from_secs(5));
 }
 
 /// The pre-build: a title pipeline made ahead of a run into the pipeline

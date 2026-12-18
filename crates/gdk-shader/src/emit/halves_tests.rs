@@ -575,6 +575,61 @@ fn reduction(op: u32, ident: u32, input: u32) -> Vec<u32> {
     w
 }
 
+/// [`reduction`] in the form of a title's tile classification: within rows
+/// by three DPP8 steps and `row_mirror` with BOUND_CTRL, then the same
+/// `v_permlanex16`, lane-32 and lane-0 reads.
+fn reduction_dpp8(op: u32, ident: u32, input: u32) -> Vec<u32> {
+    let vop2 = |word: u32| word & !(0x3F << 25) | op << 25;
+    let sel = |s: [u32; 8]| s.iter().enumerate().fold(0, |a, (i, &v)| a | v << (3 * i));
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        input,       // v3 from v0
+        0xBE8C_25C1, // s_or_saveexec_b64 s[12:13], -1
+        0xD501_0001,
+        0x0032_0600 | ident, // v_cndmask_b32 v1, ident, v3, s[12:13]
+    ]);
+    for s in [[1, 0, 3, 2, 5, 4, 7, 6], [2, 2, 0, 0, 6, 6, 4, 4], [4, 4, 4, 4, 0, 0, 0, 0]] {
+        // op v1, v1, v1 dpp8:[s]
+        w.extend([vop2(0x0602_02E9), 0x01 | sel(s) << 8]);
+    }
+    // op v1, v1, v1 row_mirror bound_ctrl:1
+    w.extend([vop2(0x0602_02FA), 0xFF08_0001 | 0x140 << 8]);
+    w.extend([
+        0xD778_0002,
+        0x0201_0101,       // v_permlanex16_b32 v2, v1, 0, 0
+        vop2(0x0602_0302), // op v1, v2, v1
+        0xD760_000E,
+        0x0001_4101,       // v_readlane_b32 s14, v1, 32
+        vop2(0x0602_020E), // op v1, s14, v1
+        0xD760_000F,
+        0x0001_0101, // v_readlane_b32 s15, v1, 0
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x7E02_020F, // v_mov_b32 v1, s15
+    ]);
+    w.extend(store(1, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// [`reduction_dpp8`] on every hardware adapter (halves and, on the Mac,
+/// dual lanes) gives the console's results.
+#[test]
+fn dpp8_reductions_across_halves_match_the_console_on_every_gpu() {
+    let mut failed = Vec::new();
+    for threads in [64, 128, 256] {
+        let want: Vec<u32> = (0..threads)
+            .map(|l| (console_reduction(threads, l, |a, b| a + b, |t| t) as f32).to_bits())
+            .collect();
+        failed.extend(differences(&reduction_dpp8(V_ADD_F32, 0x80, 0x7E06_0D00), threads, 1, &want));
+        let want: Vec<u32> = (0..threads)
+            .map(|l| console_reduction(threads, l, u32::min, |t| t ^ 0x2A))
+            .collect();
+        failed.extend(differences(&reduction_dpp8(V_MIN_U32, 0xC1, 0x3A06_00AA), threads, 1, &want));
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// What the console gives [`reduction`] of `f` (folding the inputs of a
 /// console wave's lanes) in lane `l` of a group of `threads`.
 fn console_reduction(
@@ -994,7 +1049,7 @@ fn differences_in(
 ) -> Vec<String> {
     let n = native(words, wave64, threads, lds_bytes);
     let forms = if wave64 {
-        vec![
+        let mut forms = vec![
             (
                 "halves",
                 shader(lowered_with(&n, true, narrow_waves).expect("halves")),
@@ -1003,7 +1058,16 @@ fn differences_in(
                 "wave64",
                 shader(lowered_with(&n, false, narrow_waves).expect("one wave64")),
             ),
-        ]
+        ];
+        // Mac: the same program as dual lanes (`gfx10::dual`), where the
+        // rewrite takes it; it must give the console's lanes too.
+        if let Ok(d) = crate::gfx10::dual::rewrite(&n) {
+            match lowered_with(&d, true, narrow_waves) {
+                Ok(l) => forms.push(("dual", shader(l))),
+                Err(e) => eprintln!("dual form does not lower: {e}"),
+            }
+        }
+        forms
     } else {
         vec![(
             "wave32",

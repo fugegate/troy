@@ -823,7 +823,7 @@ impl<'a> Tracer<'a> {
                 self.address(lo, hi, extra)
             }
             _ => {
-                let word = |k| inst.read(Reg::V(reg + k)).map(|v| self.vorigin(v));
+                let word = |k: u8| inst.read(Reg::V(reg + u16::from(k))).map(|v| self.vorigin(v));
                 let (Some(lo), Some(hi)) = (word(0), word(1)) else {
                     return Err("a global address");
                 };
@@ -1977,7 +1977,7 @@ impl<'a> Tracer<'a> {
                         let Term::Value(x) = self.origin(inst.read(Reg::S(code + k))?) else {
                             return None;
                         };
-                        let lane = inst.read(Reg::V(reg + k))?;
+                        let lane = inst.read(Reg::V(reg + u16::from(k)))?;
                         let (_, read) = self.defs[x.0 as usize]?;
                         let same = reads.contains(&x)
                             && read < i

@@ -42,6 +42,7 @@ fn main() {
         ("src/metal/root-view-test.hlsl", "metal-root-view.dxil"),
         ("src/metal/count-test.hlsl", "metal-count.dxil"),
         ("src/metal/indirect-producer-test.hlsl", "metal-indirect-producer.dxil"),
+        ("src/metal/rt-query-test.hlsl", "metal-rt-query.dxil"),
     ] {
         println!("cargo:rerun-if-changed={src}");
         compile("cs_6_6", "main", std::path::Path::new(src), dst);

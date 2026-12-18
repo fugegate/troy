@@ -358,6 +358,8 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
         text.push(0);
         (wm::GetClassLongPtrW(title, wm::GCLP_HICON), text)
     };
+    // macOS port: the window carries the app's name (`MACBOX_WINDOW_TITLE`).
+    let text = window_title().unwrap_or(text);
     let (sender, receiver) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("macbox-window".into())
@@ -378,6 +380,42 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
     }
     // SAFETY: the title's window, on the thread that made it.
     unsafe { wm::SetPropW(title, STAND_IN, window) };
+}
+
+/// macOS port: the text of the window the player sees, NUL-ended:
+/// `MACBOX_WINDOW_TITLE`, else `MACBOX_APP_NAME` (the Dock's name, which
+/// tools/macos/run.sh exports from `~/Library/Application Support/Troy/AppName.txt`),
+/// in place of the text the title gives its window. `0` (either) or neither
+/// set, or `MACBOX_GAME_FEEL=0`: the title's own text. Read once.
+fn window_title() -> Option<Vec<u16>> {
+    static TITLE: std::sync::OnceLock<Option<Vec<u16>>> = std::sync::OnceLock::new();
+    TITLE
+        .get_or_init(|| {
+            if matches!(
+                std::env::var("MACBOX_GAME_FEEL").as_deref().map(str::trim),
+                Ok("0" | "off" | "false")
+            ) {
+                return None;
+            }
+            let text = title_from(
+                std::env::var("MACBOX_WINDOW_TITLE").ok().as_deref(),
+                std::env::var("MACBOX_APP_NAME").ok().as_deref(),
+            )?;
+            tracing::info!(title = %text, "window title from the app name (MACBOX_WINDOW_TITLE, MACBOX_APP_NAME)");
+            Some(text.encode_utf16().chain(Some(0)).collect())
+        })
+        .clone()
+}
+
+fn title_from(title: Option<&str>, app_name: Option<&str>) -> Option<String> {
+    fn pick(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|v| !v.is_empty())
+    }
+    let text = match pick(title) {
+        Some(t) => t,
+        None => pick(app_name)?,
+    };
+    (text != "0").then(|| text.chars().take(255).collect())
 }
 
 /// Whether `MACBOX_WINDOW_SECONDARY` asks for a display: `1` (the only
@@ -519,10 +557,25 @@ extern "system" fn stand_in_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // macOS port: mouse look (`MACBOX_MOUSE_LOOK`, gameinput_mouse.rs).
+    if let Some(result) = super::gameinput::mouse_message(hwnd, message, wparam, lparam) {
+        return result;
+    }
     match message {
         // A user close (close button, Alt+F4, window or taskbar menu).
         wm::WM_CLOSE => {
             end_title("window closed", Box::new(|| {}));
+            return 0;
+        }
+        // macOS port: Cmd-Q, Quit in the Dock or a logout reach Wine's
+        // macOS driver as a quit request: WM_QUERYENDSESSION, then
+        // WM_ENDSESSION, then it ends the process at once. The title is
+        // suspended first, as for a close (`MACBOX_QUIT_SUSPEND=0`: as before).
+        wm::WM_ENDSESSION if wparam != 0 && quit_suspend() => {
+            end_title("quit from macOS (Cmd-Q, Dock or logout)", Box::new(|| {}));
+            // Wine ends the process once this returns; `end_title` ends it
+            // itself within its deadline.
+            std::thread::sleep(SUSPEND_DEADLINE + Duration::from_secs(2));
             return 0;
         }
         // No window menu from the keyboard (see `window_proc`): here it
@@ -604,6 +657,12 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // macOS port: a console title never sees a session end; agree to the
+    // quit for it, so a refusal from its procedure cannot cancel Cmd-Q (the
+    // stand-in suspends the title on WM_ENDSESSION, `MACBOX_QUIT_SUSPEND`).
+    if message == wm::WM_QUERYENDSESSION && quit_suspend() {
+        return 1;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
@@ -619,7 +678,7 @@ extern "system" fn window_proc(
         let result = wm::CallWindowProcW(title, hwnd, message, wparam, lparam);
         // The stand-in shows the title's text. Its thread never waits for
         // the title's, so this cannot deadlock.
-        if message == wm::WM_SETTEXT && !window.is_null() {
+        if message == wm::WM_SETTEXT && !window.is_null() && window_title().is_none() {
             wm::SendMessageTimeoutW(
                 window,
                 wm::WM_SETTEXT,
@@ -636,6 +695,18 @@ extern "system" fn window_proc(
 
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
+/// macOS port: `MACBOX_QUIT_SUSPEND` (on unless `0`): a quit from macOS
+/// suspends the title before the process ends, as a window close does.
+fn quit_suspend() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("MACBOX_QUIT_SUSPEND").as_deref().map(str::trim),
+            Ok("0" | "off" | "false")
+        )
+    })
+}
+
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
@@ -768,6 +839,15 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_title_comes_from_the_app_name() {
+        assert_eq!(title_from(None, None), None);
+        assert_eq!(title_from(None, Some(" Game ")), Some("Game".into()));
+        assert_eq!(title_from(Some("Shown"), Some("Game")), Some("Shown".into()));
+        assert_eq!(title_from(Some("0"), Some("Game")), None);
+        assert_eq!(title_from(Some(""), Some("0")), None);
+    }
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
 

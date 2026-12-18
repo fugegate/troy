@@ -699,6 +699,28 @@ pub(super) fn rumble_dropped() -> bool {
     })
 }
 
+/// `MACBOX_PAD_BACKGROUND=1` keeps host pads driving the title while another
+/// app is in front. Unset (the default), a host pad reads at rest (still
+/// connected, so the title shows no disconnect) while the title's window is
+/// not the foreground window, as a native Mac game ignores its controller
+/// once you Cmd-Tab away: Wine's XInput reads pads whatever app is active,
+/// while the keyboard and mouse already stop at the focus change.
+#[cfg(any(windows, test))]
+pub(super) fn pad_in_background(pad: PadState, focused: bool) -> PadState {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        let keep = std::env::var("MACBOX_PAD_BACKGROUND")
+            .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
+        tracing::info!(
+            keep,
+            "pads in the background: {} (MACBOX_PAD_BACKGROUND)",
+            if keep { "read as usual" } else { "read at rest while another app is in front" }
+        );
+        keep
+    });
+    if focused || keep { pad } else { PadState::default() }
+}
+
 /// `MACBOX_PAD_REARM` on the host: the switch, the decisions, and the helper
 /// thread that re-arms XInput and holds the second module.
 #[cfg(windows)]
@@ -1014,14 +1036,30 @@ impl Mac {
 }
 
 /// Whether the title sees one pad (`MACBOX_ONE_PAD=1`); see the module notes.
+/// Unset, it follows `MACBOX_MOUSE_LOOK`: with mouse look on, a host pad
+/// left switched on (or one whose stick drifts) took the keyboard's
+/// stand-in away, and the mouse and keys with it (not with `MACBOX_GAME_FEEL=0`).
 pub(super) fn one_pad_from_env() -> bool {
-    let on = std::env::var("MACBOX_ONE_PAD").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
+    let feel = !matches!(
+        std::env::var("MACBOX_GAME_FEEL").as_deref().map(str::trim),
+        Ok("0" | "off" | "false")
+    );
+    let mouse_look = std::env::var("MACBOX_MOUSE_LOOK").ok().filter(|_| feel);
+    let on = one_pad_for(std::env::var("MACBOX_ONE_PAD").ok().as_deref(), mouse_look.as_deref());
     if on {
         tracing::info!(
-            "one pad: the title sees one pad, fed by the keyboard and every host pad (MACBOX_ONE_PAD)"
+            "one pad: the title sees one pad, fed by the keyboard, the mouse and every host pad (MACBOX_ONE_PAD; on by default with MACBOX_MOUSE_LOOK)"
         );
     }
     on
+}
+
+fn one_pad_for(one_pad: Option<&str>, mouse_look: Option<&str>) -> bool {
+    let on = |v: &str| !matches!(v.trim(), "" | "0" | "off");
+    match one_pad {
+        Some(v) if !v.trim().is_empty() => on(v),
+        _ => mouse_look.is_some_and(on),
+    }
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -1055,6 +1093,24 @@ pub(super) fn latch_for_tests(hold: u64) -> Mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_pad_follows_mouse_look_unless_set() {
+        assert!(!one_pad_for(None, None));
+        assert!(one_pad_for(None, Some("1")));
+        assert!(!one_pad_for(Some("0"), Some("1")));
+        assert!(one_pad_for(Some("1"), None));
+        assert!(!one_pad_for(None, Some("0")));
+    }
+
+    /// `MACBOX_PAD_BACKGROUND` unset: a pad reads at rest only while the
+    /// title is not in front.
+    #[test]
+    fn a_pad_rests_while_another_app_is_in_front() {
+        let pad = PadState { buttons: 1, left_x: 0.5, ..PadState::default() };
+        assert_eq!(pad_in_background(pad, true), pad);
+        assert_eq!(pad_in_background(pad, false), PadState::default());
+    }
 
     const A: u32 = 4;
 
@@ -1539,4 +1595,19 @@ mod tests {
         assert_eq!(mac.latch(1, None, 50), None);
         assert_eq!(mac.latch(1, pad(0, 0.0), 60).unwrap().buttons, 0);
     }
+}
+
+/// One log line the first time the title asks for each kind of input in each
+/// way (`input query`), so a log shows what the title reads: for example
+/// whether it ever takes keyboard readings or only gamepad ones. A handful of
+/// lines a run; changes nothing.
+pub(super) fn first_query(what: &'static str, kind: u32) {
+    static SEEN: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.contains(&(what, kind)) {
+        return;
+    }
+    seen.push((what, kind));
+    drop(seen);
+    tracing::info!(what, kind = format_args!("{kind:#x}"), "input query: first of its kind");
 }

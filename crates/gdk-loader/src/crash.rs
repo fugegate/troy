@@ -33,6 +33,103 @@ const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
 pub(crate) const MAX_FRAMES: usize = 40;
 
+/// What MacBox's own bookkeeping knows about an address, for the report of
+/// an access violation: writes a short note to `out` and returns whether
+/// it knows anything. Called on the faulting thread while it is stopped in
+/// the exception: it must not wait for a lock (the thread may hold it) and
+/// should not allocate.
+pub type AddressNote = fn(address: usize, out: &mut dyn std::fmt::Write) -> bool;
+
+/// The registered [`AddressNote`]s (function pointers; 0: none).
+static ADDRESS_NOTES: [std::sync::atomic::AtomicUsize; 4] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+
+/// Has reports of access violations say what `note` knows about the fault
+/// address and about the addresses in the registers (a title that reads a
+/// null out of its own data still holds the pointer to that data in one).
+/// Up to four; more are ignored.
+pub fn note_addresses_with(note: AddressNote) {
+    for slot in &ADDRESS_NOTES {
+        // Taken now, or holding this one already.
+        match slot.compare_exchange(0, note as usize, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(held) if held == note as usize => return,
+            Err(_) => {}
+        }
+    }
+}
+
+/// A note of bounded length that takes no memory from the heap; what does
+/// not fit is cut off.
+struct Note {
+    bytes: [u8; 240],
+    len: usize,
+}
+
+impl Note {
+    fn as_str(&self) -> &str {
+        // Only whole `str`s went in, cut at character boundaries.
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Write for Note {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let mut n = s.len().min(self.bytes.len() - self.len);
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.bytes[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// What the registered [`AddressNote`]s know about `address`, if anything.
+fn address_note(address: usize) -> Option<Note> {
+    let mut note = Note {
+        bytes: [0; 240],
+        len: 0,
+    };
+    let mut any = false;
+    for slot in &ADDRESS_NOTES {
+        let f = slot.load(Ordering::Acquire);
+        if f == 0 {
+            break;
+        }
+        if any {
+            let _ = std::fmt::Write::write_str(&mut note, "; ");
+        }
+        let before = note.len;
+        // SAFETY: only `note_addresses_with` stores here, and it stores an
+        // `AddressNote`.
+        let f = unsafe { std::mem::transmute::<usize, AddressNote>(f) };
+        if f(address, &mut note) {
+            any = true;
+        } else {
+            // Nothing known: drop the separator and whatever it wrote.
+            note.len = if any { before - 2 } else { 0 };
+        }
+    }
+    any.then_some(note)
+}
+
+/// The addresses of an access violation worth a note: the one accessed,
+/// then the registers' values, each once, without those in the first
+/// 64 KiB (nulls and small numbers).
+fn noted_addresses(accessed: usize, registers: &[(&'static str, u64); 16]) -> [(&'static str, usize); 17] {
+    let mut out = [("", 0usize); 17];
+    let mut n = 0;
+    let all = std::iter::once(("accessed", accessed)).chain(registers.iter().map(|&(name, v)| (name, v as usize)));
+    for (name, value) in all {
+        if value >= 0x1_0000 && !out[..n].iter().any(|&(_, seen)| seen == value) {
+            out[n] = (name, value);
+            n += 1;
+        }
+    }
+    out
+}
+
 /// Memory saved to files when a crash is reported: (address, length, file).
 #[cfg(feature = "diagnostics")]
 static SAVE: std::sync::OnceLock<Vec<(usize, usize, std::path::PathBuf)>> =
@@ -994,6 +1091,36 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
+    if code == EXCEPTION_ACCESS_VIOLATION {
+        // What MacBox knows of the memory the access and the registers
+        // point at (mapped or unmapped physical pages and when, wraps).
+        let registers = [
+            ("rax", context.Rax),
+            ("rbx", context.Rbx),
+            ("rcx", context.Rcx),
+            ("rdx", context.Rdx),
+            ("rsi", context.Rsi),
+            ("rdi", context.Rdi),
+            ("rsp", context.Rsp),
+            ("rbp", context.Rbp),
+            ("r8", context.R8),
+            ("r9", context.R9),
+            ("r10", context.R10),
+            ("r11", context.R11),
+            ("r12", context.R12),
+            ("r13", context.R13),
+            ("r14", context.R14),
+            ("r15", context.R15),
+        ];
+        for (name, value) in noted_addresses(p[1], &registers) {
+            if value == 0 {
+                break;
+            }
+            if let Some(note) = address_note(value) {
+                line(format!("  {name} {value:#x}: {}", note.as_str()));
+            }
+        }
+    }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
@@ -1416,6 +1543,61 @@ mod tests {
         let captured = capture_frames();
         std::hint::black_box(&captured);
         captured
+    }
+
+    #[test]
+    fn a_note_is_cut_where_it_no_longer_fits_and_takes_whole_characters() {
+        use std::fmt::Write;
+        let mut note = Note {
+            bytes: [0; 240],
+            len: 0,
+        };
+        write!(note, "{}", "a".repeat(238)).unwrap();
+        // Two bytes left: "é" (two bytes) fits, the next one does not.
+        write!(note, "é").unwrap();
+        write!(note, "é and more").unwrap();
+        assert_eq!(note.len, 240);
+        assert!(note.as_str().ends_with("aé"));
+    }
+
+    #[test]
+    fn the_accessed_address_and_the_registers_are_noted_once_each_without_small_values() {
+        let mut registers = [("r", 0u64); 16];
+        registers[0] = ("rax", 0);
+        registers[1] = ("rbx", 0x18);
+        registers[2] = ("rcx", 0x1_4000_0000);
+        registers[3] = ("rdx", 0x1_4000_0000);
+        registers[4] = ("rsi", 0x7fff_0000);
+        let noted = noted_addresses(0x100, &registers);
+        assert_eq!(noted[0], ("rcx", 0x1_4000_0000), "a null-page access and small values are left out");
+        assert_eq!(noted[1], ("rsi", 0x7fff_0000), "a value seen before is not noted again");
+        assert_eq!(noted[2], ("", 0));
+        let noted = noted_addresses(0x1_4000_0000, &registers);
+        assert_eq!((noted[0], noted[1], noted[2]), (("accessed", 0x1_4000_0000), ("rsi", 0x7fff_0000), ("", 0)));
+    }
+
+    #[test]
+    fn registered_notes_say_what_they_know_about_an_address_joined_in_order() {
+        fn pages(address: usize, out: &mut dyn std::fmt::Write) -> bool {
+            address == 0x5_0000_1234 && write!(out, "pages unmapped 0.250 s ago").is_ok()
+        }
+        fn wraps(address: usize, out: &mut dyn std::fmt::Write) -> bool {
+            // Writes before it knows that it has nothing to say for some.
+            let _ = write!(out, "wrap");
+            address & 0xfff == 0x234
+        }
+        note_addresses_with(pages);
+        note_addresses_with(wraps);
+        note_addresses_with(pages); // a second time: not called twice
+        assert_eq!(address_note(0x5_0000_1234).unwrap().as_str(), "pages unmapped 0.250 s ago; wrap");
+        assert_eq!(address_note(0x6_0000_0234).unwrap().as_str(), "wrap");
+        assert!(address_note(0x6_0000_0000).is_none(), "nothing known: no note");
+        // Only the first knows this one: what the second wrote is dropped.
+        fn first_only(address: usize, out: &mut dyn std::fmt::Write) -> bool {
+            address == 0x7_0000_0000 && write!(out, "first").is_ok()
+        }
+        note_addresses_with(first_only);
+        assert_eq!(address_note(0x7_0000_0000).unwrap().as_str(), "first");
     }
 
     #[test]

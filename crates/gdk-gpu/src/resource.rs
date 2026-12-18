@@ -573,14 +573,48 @@ pub(crate) extern "system" fn allocation_info(
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
+/// The newer description (`D3D12_RESOURCE_DESC1`, 64 bytes): the plain
+/// description's fields, then the sampler feedback mip region (width,
+/// height, depth) at byte 52, inside what is the plain description's tail
+/// padding. Embedding [`ResourceDesc`] (56 bytes with that padding) would
+/// read every description after the first 8 bytes off.
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: u32,
+    flags: u32,
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+const _: () = assert!(size_of::<ResourceDesc1>() == 64);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc1, mip_region) == 52);
+
+impl ResourceDesc1 {
+    /// The plain description of the same resource.
+    fn to_desc(self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_count: self.sample_count,
+            sample_quality: self.sample_quality,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+}
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
@@ -606,7 +640,8 @@ pub(crate) extern "system" fn allocation_info2(
         // SAFETY: the title passes `count` descriptions.
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+    let plain: Vec<ResourceDesc> = descs.iter().map(|d| d.to_desc()).collect();
+    let total = place(plain.iter(), |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
@@ -1661,7 +1696,18 @@ pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize
     let [plane] = &t.planes[..] else {
         return None;
     };
+    let mut layout = plane.layout.clone();
     let size = usize::try_from(t.size).ok()?;
+    // A 256x256 R32_FLOAT render-target plane (SW_64KB_R_X) at a 64 KiB
+    // boundary is addressed with the console's pipes and packers, so its
+    // copy-back (`MACBOX_TEXTURE_BACK`) works; other layouts are unchanged.
+    const R32_FLOAT: u32 = 41;
+    if r.desc.format == R32_FLOAT && (r.data() as usize).is_multiple_of(65536) {
+        layout.configure_render_xor(match crate::console::current() {
+            crate::console::Console::SeriesS => texture::RenderPipeConfig::Pipes8Packers4,
+            crate::console::Console::SeriesX => texture::RenderPipeConfig::Pipes32Packers8,
+        });
+    }
     let room = match r.backing {
         Backing::Committed(ref memory) => Some(memory.layout.size()),
         // SAFETY: a placed resource holds its heap.
@@ -1675,7 +1721,7 @@ pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize
     if plane.layout.size > t.size || room.is_some_and(|room| size > room) {
         return None;
     }
-    Some((plane.layout.clone(), r.data() as usize, size))
+    Some((layout, r.data() as usize, size))
 }
 
 /// mac (`MACBOX_DEPTH_TOUCH_LOG`, `crate::depth_touch`): dimension, width,
@@ -3068,6 +3114,12 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 /// `format`, console layout `layout` (1 linear), one mip.
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) -> This {
+    test_texture_mips(width, height, format, layout, 1)
+}
+
+/// As [`test_texture`], with `mips` mip levels.
+#[cfg(all(test, windows))]
+pub(crate) fn test_texture_mips(width: u64, height: u32, format: u32, layout: u32, mips: u16) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -3081,7 +3133,7 @@ pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) ->
         width,
         height,
         depth_or_array_size: 1,
-        mip_levels: 1,
+        mip_levels: mips,
         format,
         sample_count: 1,
         sample_quality: 0,
@@ -3101,6 +3153,25 @@ pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) ->
     );
     assert_eq!(hr, S_OK);
     out
+}
+
+/// The description of a `width` x `height` render target of `format`
+/// (tests of the Metal backend's targets).
+#[cfg(all(test, windows))]
+pub(crate) fn test_target_desc(width: u64, height: u32, format: u32, flags: u32) -> ResourceDesc {
+    ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags,
+    }
 }
 
 #[cfg(test)]

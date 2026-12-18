@@ -13,6 +13,12 @@
 //!   atomics, calls with an effect, with their operands' values) and how it
 //!   ended. The passes must leave that list as it was for every input.
 //!
+//! Mac (`opt::more`): reads the passes take to give the same value for the
+//! whole run (the host's tables; buffers, textures in a program that writes
+//! none: `Module::assume`, asked before the first run) are a hash of their
+//! arguments alone. That is the passes' premise, which a run here cannot
+//! test; what it tests is that they change nothing else.
+//!
 //! [`Shader::finish`](crate::emit::shader) runs both before and after the
 //! passes when [`arm`] asked for it, and keeps the result for [`take`].
 
@@ -49,9 +55,29 @@ pub(crate) struct Report {
     pub cut: bool,
     /// The bitcode's length and hash, to find the report of a container.
     pub bitcode: (usize, u64),
+    /// Mac: the calls the module makes after the passes, as it is written:
+    /// the function, whether its handle is one of the host's tables, and
+    /// its first operand after the opcode where that is a number.
+    pub calls: Vec<(String, bool, Option<u64>)>,
+    /// Mac: the module's effects after the passes on the inputs 1 to the
+    /// number [`arm_runs`] asked for.
+    pub runs: Vec<Vec<Event>>,
+}
+
+impl Report {
+    /// The calls of `dx.op.<name>` written.
+    pub(crate) fn calls_of(&self, name: &str) -> usize {
+        self.calls.iter().filter(|c| c.0.strip_prefix("dx.op.") == Some(name)).count()
+    }
+
+    /// The reads of the host's tables written.
+    pub(crate) fn table_reads(&self) -> usize {
+        self.calls.iter().filter(|c| c.1 && c.0.starts_with("dx.op.rawBufferLoad")).count()
+    }
 }
 
 thread_local! {
+    static RUNS: Cell<u64> = const { Cell::new(0) };
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static REPORTS: RefCell<Vec<Report>> = const { RefCell::new(Vec::new()) };
 }
@@ -61,6 +87,12 @@ thread_local! {
 pub(crate) fn arm(on: bool) {
     ARMED.with(|a| a.set(on));
     REPORTS.with(|r| r.borrow_mut().clear());
+}
+
+/// Mac: asks for the effects of the modules checked from now on, on the
+/// inputs 1 to `n` ([`Report::runs`]).
+pub(crate) fn arm_runs(n: u64) {
+    RUNS.with(|r| r.set(n));
 }
 
 pub(crate) fn armed() -> bool {
@@ -137,6 +169,17 @@ pub(crate) fn after(m: &Module, before: Before, bitcode: &[u8], strict: bool) {
         );
     }
     if armed() {
+        let (live, reached) = (m.live(), m.reached());
+        for blk in m.blocks.iter().enumerate().filter(|(b, _)| reached[*b]).map(|(_, blk)| blk) {
+            for &i in blk.body.iter().filter(|i| live[**i as usize]) {
+                if let Op::Call(f, args) = &m.insts[i as usize].op {
+                    let table = args.get(1).is_some_and(|&h| m.host_table(h));
+                    let first = args.get(1).and_then(|&a| m.int_k(a)).map(|k| k.1);
+                    report.calls.push((m.funcs[*f as usize].name.clone(), table, first));
+                }
+            }
+        }
+        report.runs = (1..=RUNS.with(Cell::get)).map(|seed| run(m, seed).0).collect();
         REPORTS.with(|r| r.borrow_mut().push(report));
     }
 }
@@ -566,12 +609,24 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                     lanes += 1;
                     hash(seed, &[9, old, u64::from(old == args[1])])
                 }
-                Op::Call(f, _) => {
+                Op::Call(f, operands) => {
                     let func = &m.funcs[*f as usize];
                     let mut w = vec![10, name_word(&func.name)];
                     w.extend(&args);
+                    // Mac (`opt::sync`): a run here is one thread's, which
+                    // a group barrier that fences only shared memory does
+                    // nothing to; with that pass on, such a barrier is no
+                    // effect before the passes or after (the pass's own
+                    // tests say which ones go).
+                    let shared_sync = m.passes & super::SYNCS != 0
+                        && func.name == "dx.op.barrier"
+                        && operands.get(1).and_then(|&a| m.int_value(a)) == Some(1 | 8);
                     match effects[*f as usize] {
+                        _ if shared_sync => {}
                         Effect::Pure => {}
+                        // What the passes take to read the same for the
+                        // whole run (`Module::assume`) does here too.
+                        Effect::Reads if m.reads_the_same(*f, operands) => {}
                         Effect::Reads => w.push(writes),
                         Effect::Lanes => w.push(lanes),
                         Effect::Writes => {

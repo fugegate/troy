@@ -3987,7 +3987,12 @@ pub(crate) mod tests {
             "pages and read marks kept"
         );
         assert!(words[first..end].iter().all(|&w| w == 0), "every lock free");
-        assert_eq!(words[end..], [0xA5A5_A5A5], "the give-up count kept");
+        // The give-up count, then the verify read marks
+        // (`gdk_shader::emit::VIEW_READS_VERIFY`).
+        assert!(
+            words[end..].iter().all(|&w| w == 0xA5A5_A5A5),
+            "the give-up count and the verify read marks kept"
+        );
         words[first + 7] = 1;
         assert_eq!(free_locks(&mut words), 1, "one lock left taken");
         assert_eq!(free_locks(&mut words), 0, "none the second time");

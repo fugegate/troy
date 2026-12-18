@@ -92,7 +92,7 @@ impl Lower<'_> {
             let end = self.s.m.bin(c, Bin::Add, in_view, end);
             let fits = self.s.m.cmp(c, pred::IULE, end, limit);
             let x = self.s.m.select(c, fits, x, zero);
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg + k as u16), x, guard);
         }
         Ok(())
     }

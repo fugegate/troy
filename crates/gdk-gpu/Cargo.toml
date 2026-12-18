@@ -29,6 +29,12 @@ diagnostics = []
 # recorder (`replay::testing`). Not in any build of the runtime.
 replay-testing = []
 
+# `.cargo/config.toml` names a C compiler for this target (libdeflate needs
+# one). BLAKE3 would then build its assembly; it stays the Rust code it has
+# always been here.
+[target.x86_64-pc-windows-gnullvm.dependencies]
+blake3 = { workspace = true, features = ["pure"] }
+
 [lints]
 workspace = true
 

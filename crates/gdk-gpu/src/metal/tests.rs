@@ -73,6 +73,103 @@ fn wrapped_memory_is_filled_then_copied_by_the_gpu_in_order() {
     m.release(w.handle);
 }
 
+/// Copies and fills right after compute work (a buffer UAV clear opens the
+/// compute encoder), aligned and not, land byte for byte and in order;
+/// with `MACBOX_METAL_COPY_IN_COMPUTE=1` they run as kernels in that encoder.
+#[test]
+fn copies_and_fills_after_compute_land_in_order_byte_for_byte() {
+    let Some(m) = bridge("copies_and_fills_after_compute_land_in_order_byte_for_byte") else { return };
+    let memory = Memory::new(1 << 20);
+    let b = memory.bytes();
+    for (i, x) in b.iter_mut().enumerate() {
+        *x = (i * 7 + 3) as u8;
+    }
+    let mut want = b.to_vec();
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let mut s = Stream::default();
+    // Clear 64 words at 0x100 to 0x11223344 (compute).
+    s.clear_uav(0, w.handle, 0x100, 64, 0, [0x1122_3344; 4]);
+    for i in 0..64 {
+        want[0x100 + 4 * i..0x104 + 4 * i].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    }
+    s.barrier();
+    // Aligned copy of the cleared words, then unaligned copies of odd sizes.
+    s.copy((w.handle, 0x100), (w.handle, 0x8000), 256);
+    let (src, dst) = (0x100usize, 0x8000usize);
+    want.copy_within(src..src + 256, dst);
+    s.barrier();
+    s.clear_uav(0, w.handle, 0x400, 4, 0, [7; 4]);
+    for i in 0..4 {
+        want[0x400 + 4 * i..0x404 + 4 * i].copy_from_slice(&7u32.to_le_bytes());
+    }
+    s.barrier();
+    s.copy((w.handle, 0x8003), (w.handle, 0x9005), 1001);
+    want.copy_within(0x8003..0x8003 + 1001, 0x9005);
+    s.barrier();
+    s.clear_uav(0, w.handle, 0x500, 4, 0, [9; 4]);
+    for i in 0..4 {
+        want[0x500 + 4 * i..0x504 + 4 * i].copy_from_slice(&9u32.to_le_bytes());
+    }
+    s.barrier();
+    s.fill(w.handle, 0xa001, 333, 0xc5);
+    want[0xa001..0xa001 + 333].fill(0xc5);
+    s.barrier();
+    s.clear_uav(0, w.handle, 0x600, 4, 0, [5; 4]);
+    for i in 0..4 {
+        want[0x600 + 4 * i..0x604 + 4 * i].copy_from_slice(&5u32.to_le_bytes());
+    }
+    s.barrier();
+    s.fill(w.handle, 0xb000, 4096, 0x3c);
+    want[0xb000..0xb000 + 4096].fill(0x3c);
+    s.barrier();
+    // A copy of what the fill wrote: ordered after it by the barrier.
+    s.copy((w.handle, 0xb000), (w.handle, 0xc010), 64);
+    want.copy_within(0xb000..0xb040, 0xc010);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0);
+    let got = memory.bytes();
+    if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) {
+        panic!("byte {i:#x} is {:#x}, not {:#x}", got[i], want[i]);
+    }
+    m.release(w.handle);
+}
+
+/// `K_TIMESTAMP` (`MACBOX_GPU_TIMESTAMPS=gpu`): the library writes each
+/// word, before the serial counts as finished, with a host-clock time that
+/// follows the work before it and lies within the submission.
+#[test]
+fn stream_timestamps_are_written_in_order_on_the_host_clock() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let Some(m) = bridge("stream_timestamps_are_written_in_order_on_the_host_clock") else { return };
+    let memory = Memory::new(64 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let slots = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let before = m.host_ns();
+    let mut s = Stream::default();
+    s.timestamp(slots[0].as_ptr() as u64);
+    for _ in 0..8 {
+        s.fill(w.handle, 0, 32 << 20, 0x5a);
+        s.barrier();
+        s.copy((w.handle, 0), (w.handle, 32 << 20), 32 << 20);
+        s.barrier();
+    }
+    s.timestamp(slots[1].as_ptr() as u64);
+    s.timestamp(slots[2].as_ptr() as u64);
+    let serial = m.submit(&mut s).expect("submit");
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while m.completed() < serial {
+        assert!(std::time::Instant::now() < until, "the GPU did not finish");
+        std::thread::yield_now();
+    }
+    let after = m.host_ns();
+    let t: Vec<u64> = slots.iter().map(|a| a.load(Ordering::Acquire)).collect();
+    assert!(t.iter().all(|&v| v >= before && v <= after), "{t:?} outside {before}..{after}");
+    assert!(t[0] < t[1] && t[1] <= t[2], "{t:?}");
+    assert_eq!(m.errors(), 0);
+    m.release(w.handle);
+}
+
 /// Title memory the write watch guards is read-only when it is wrapped;
 /// Metal then maps it read-only for the GPU and drops its stores without
 /// an error. The backend's wraps open such pages meanwhile
@@ -148,18 +245,38 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = format!(r"Z:\tmp\macbox-archive-test-{}-{nanos}", std::process::id());
     let (good, blocked) = (format!(r"{root}\good"), format!(r"{root}\blocked"));
-    for dir in [&good, &blocked] {
+    let poisoned = format!(r"{root}\poisoned");
+    let grown = format!(r"{root}\grown");
+    for dir in [&good, &blocked, &poisoned, &grown] {
         std::fs::create_dir_all(dir).unwrap();
     }
     let exe = std::env::current_exe().unwrap();
     let mut outcome = Ok(());
-    for (phase, cache) in [("write", &good), ("hit", &good), ("blocked", &blocked)] {
-        let out = std::process::Command::new(&exe)
+    for (phase, cache) in [
+        ("write", &good),
+        ("hit", &good),
+        ("blocked", &blocked),
+        ("poison", &poisoned),
+        ("poison-hit", &poisoned),
+        ("grown", &grown),
+    ] {
+        let mut child = std::process::Command::new(&exe);
+        child
             .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
             .env(ARCHIVE_PHASE, phase)
-            .env("MACBOX_METAL_CACHE", cache)
-            .output()
-            .unwrap();
+            .env("MACBOX_METAL_CACHE", cache);
+        // In "poison", the first pipeline registered breaks every shard it
+        // is in (the bridge reads this file at start).
+        let poison = std::path::Path::new(cache).join("macbox-test-archive-poison");
+        if phase == "poison" {
+            std::fs::write(&poison, "1").unwrap();
+        } else if phase == "grown" {
+            // Every archive grown one registration at a time fails.
+            std::fs::write(&poison, "grown").unwrap();
+        } else {
+            let _ = std::fs::remove_file(&poison);
+        }
+        let out = child.output().unwrap();
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         if !out.status.success() || !text.contains("1 passed") {
             outcome = Err(format!("phase {phase} failed:\n{text}"));
@@ -187,23 +304,64 @@ fn archive_phase(phase: &str) {
         .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("metal-cache-")))
         .expect("the bridge made its cache folder");
     let shard = folder.join("pipelines.metallib");
+    let depth_shard = folder.join("pipelines-d-00.metallib");
+    let is_shard = |p: &std::path::Path| std::fs::metadata(p).is_ok_and(|md| md.is_file() && md.len() > 0);
     let before = m.archive_stats(false);
     assert_eq!(before.enabled, 1, "{before:?}");
     match phase {
         "write" => {
             assert_eq!(before.shards_loaded, 0, "{before:?}");
             draw();
+            // A pipeline without a fragment stage goes into a shard of its own.
+            m.release(archive_pipeline(m, None));
             let after = m.archive_stats(true);
-            assert!(after.shards_written >= 1, "no shard was written: {after:?}");
+            assert!(after.shards_written >= 2, "the shards were not written: {after:?}");
             assert_eq!((after.add_failures, after.save_failures, after.rename_failures), (0, 0, 0), "{after:?}");
-            assert!(std::fs::metadata(&shard).is_ok_and(|md| md.is_file() && md.len() > 0), "no shard at {shard:?}");
+            assert!(is_shard(&shard), "no shard at {shard:?}");
+            assert!(is_shard(&depth_shard), "no depth-only shard at {depth_shard:?}");
         }
         "hit" => {
-            assert_eq!(before.shards_loaded, 1, "{before:?}");
+            assert_eq!(before.shards_loaded, 2, "{before:?}");
             draw();
-            let after = m.archive_stats(false);
-            assert!(after.hits > before.hits, "the pipeline was not found in the shard: {after:?}");
+            m.release(archive_pipeline(m, None));
+            let after = m.archive_stats(true);
+            assert!(after.hits >= before.hits + 2, "the pipelines were not found in the shards: {after:?}");
             assert_eq!(after.misses, before.misses, "{after:?}");
+            assert_eq!(after.shards_written, 0, "a shard on disk was written again: {after:?}");
+        }
+        "poison" => {
+            assert_eq!(before.shards_loaded, 0, "{before:?}");
+            // Two pipelines of one shard: the first breaks it.
+            m.release(archive_pipeline(m, Some(15)));
+            m.release(archive_pipeline(m, Some(7)));
+            let after = m.archive_stats(true);
+            assert!(after.save_failures >= 1, "the poisoned shard did not fail: {after:?}");
+            assert_eq!((after.offenders, after.rebuilds), (1, 1), "{after:?}");
+            assert!(after.shards_written >= 1, "the shard was not rebuilt: {after:?}");
+            assert!(is_shard(&shard), "no rebuilt shard at {shard:?}");
+            let skip = std::fs::read_to_string(folder.join("pipelines-skip.txt")).unwrap_or_default();
+            assert_eq!(skip.lines().count(), 1, "skip list: {skip:?}");
+        }
+        "grown" => {
+            m.release(archive_pipeline(m, Some(15)));
+            m.release(archive_pipeline(m, Some(7)));
+            let after = m.archive_stats(true);
+            // Rewritten from a fresh archive, no pipeline blamed.
+            assert!(after.save_failures >= 1, "the grown archive did not fail: {after:?}");
+            assert_eq!((after.offenders, after.rebuilds), (0, 1), "{after:?}");
+            assert!(after.shards_written >= 1 && is_shard(&shard), "the shard was not rewritten: {after:?}");
+        }
+        "poison-hit" => {
+            assert_eq!(before.shards_loaded, 1, "{before:?}");
+            m.release(archive_pipeline(m, Some(15)));
+            m.release(archive_pipeline(m, Some(7)));
+            let after = m.archive_stats(true);
+            // The good pipeline comes from the rebuilt shard; the one that
+            // broke it is compiled and stays out of the archive.
+            assert_eq!(after.hits, before.hits + 1, "{after:?}");
+            assert_eq!(after.misses, before.misses + 1, "{after:?}");
+            assert_eq!(after.skipped, 1, "the skip list was not kept: {after:?}");
+            assert_eq!((after.shards_written, after.save_failures), (0, 0), "{after:?}");
         }
         "blocked" => {
             // A folder where the shard goes: writing it fails at the rename.
@@ -217,6 +375,35 @@ fn archive_phase(phase: &str) {
         }
         _ => panic!("unknown phase {phase}"),
     }
+}
+
+/// A render pipeline from draw-test.hlsl's vertex program for the archive
+/// test: with `mask`, its pixel program over an RGBA8 target written with
+/// that colour mask; without, no fragment stage over a depth target.
+#[cfg(macbox_dxc_metal)]
+fn archive_pipeline(m: &Metal, mask: Option<u64>) -> Handle {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    const DEPTH32_FLOAT: u64 = 252;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    match mask {
+        Some(mask) => {
+            targets.colors[0] = RGBA8_UNORM;
+            targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], mask);
+        }
+        None => targets.depth = DEPTH32_FLOAT,
+    }
+    let fragment = mask.map(|_| pixel.as_slice());
+    m.render_pipeline(crate::metal::Program::Vertex(&vertex), fragment, &targets, &[])
+        .unwrap_or_else(|e| panic!("archive pipeline ({mask:?}): {e}"))
+        .handle
 }
 
 /// The converter runtime's heap entry: GPU address, texture view id, metadata.
@@ -314,6 +501,8 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
         views.add(5).write(Entry { gpu: 0, view: texture.resource_id, metadata: 0 });
         views.add(7).write(Entry { gpu: at(0x2000), view: 0, metadata: 256 });
         samplers.at.cast::<Entry>().add(3).write(Entry { gpu: sampler.resource_id, view: 0, metadata: 0 });
+        // The static sampler's table (`descriptor::metal::static_sampler_table`).
+        data.at.add(0x9000).cast::<Entry>().write(Entry { gpu: sampler.resource_id, view: 0, metadata: 0 });
     }
     let words = data.words();
     words[0x5000 / 4] = 10;
@@ -331,6 +520,9 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
     for (i, offset) in [0x5000u64, 0x6000, 0x3000, 0x8000, 0x4000, 0x7000].iter().enumerate() {
         arguments[64 + i * 8..72 + i * 8].copy_from_slice(&at(*offset).to_le_bytes());
     }
+    // Then the static samplers' table: the converter reads the sampler from
+    // it wherever it does not make the sampler constant (as on an M1 Max).
+    arguments[112..120].copy_from_slice(&at(0x9000).to_le_bytes());
     let mut s = Stream::default();
     s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, ws.handle), &arguments, [1, 1, 1]);
     let serial = m.submit(&mut s).expect("submit");
@@ -2102,4 +2294,529 @@ fn a_depth_stencil_textures_depth_plane_copies_into_a_depth_texture_through_a_bu
     for handle in [ds.handle, d.handle, wrapped.handle] {
         m.release(handle);
     }
+}
+
+/// The sparse tests check deltas of the bridge's process-wide counters
+/// (tiles mapped, heaps, maps): run side by side, one test's frees showed up
+/// in another's deltas (240 of 256 tiles "mapped" was another test's 16-tile
+/// mip given back meanwhile). They hold this for their whole run.
+fn sparse_tests_alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A sparse texture made through the bridge (`TextureArgs::sparse`),
+/// as `MACBOX_TEX_SPARSE=1` makes CPU-fed textures with mips.
+fn sparse_texture(m: &Metal, format: u64, size: u32, layers: u32, levels: u32) -> Option<Object> {
+    let kind = if layers > 1 { texture::kind::TWO_ARRAY } else { texture::kind::TWO };
+    let (t, sparse) = m
+        .texture_made(TextureArgs {
+            kind,
+            format,
+            width: u64::from(size),
+            height: u64::from(size),
+            layers: u64::from(layers),
+            levels: u64::from(levels),
+            usage: 1 | 0x10,
+            storage: 2,
+            sparse: 1,
+            ..Default::default()
+        })
+        .expect("texture");
+    if !sparse {
+        // Placement sparse textures need macOS 26; older systems get a
+        // dense texture, which the rest of the suite already covers.
+        eprintln!("placement sparse textures are not available here; nothing to check");
+        m.release(t.handle);
+        return None;
+    }
+    Some(t)
+}
+
+fn submit_and_wait(m: &Metal, s: &mut Stream) {
+    let serial = m.submit(s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+}
+
+/// A released sparse texture's tiles go back once its Metal object is gone
+/// (after the residency set's next commit) and a later submission frees
+/// them: submits barriers until `done` holds for the counters, at most 8.
+fn settle_sparse(m: &Metal, done: impl Fn(&bridge::SparseStatsArgs) -> bool) -> bridge::SparseStatsArgs {
+    for _ in 0..8 {
+        let st = m.sparse_stats();
+        if done(&st) {
+            return st;
+        }
+        let mut s = Stream::default();
+        s.barrier();
+        submit_and_wait(m, &mut s);
+    }
+    m.sparse_stats()
+}
+
+/// Lets the frees an earlier test left pending land before a test takes its
+/// baseline (a released texture's tiles go back over the next submissions,
+/// and landing inside the next test they underflowed its deltas): submits
+/// barriers until two in a row change no counter, at most 8.
+fn drain_sparse(m: &Metal) {
+    let key = |st: &bridge::SparseStatsArgs| (st.textures, st.mapped_bytes, st.heap_bytes, st.heaps);
+    let mut last = key(&m.sparse_stats());
+    let mut quiet = 0;
+    for _ in 0..8 {
+        let mut s = Stream::default();
+        s.barrier();
+        submit_and_wait(m, &mut s);
+        let now = key(&m.sparse_stats());
+        quiet = if now == last { quiet + 1 } else { 0 };
+        if quiet == 2 {
+            return;
+        }
+        last = now;
+    }
+}
+
+/// Mips of a sparse texture that nothing wrote read zero, by blit as by a
+/// shader, and the mips that were written keep their texels; only the
+/// written ones take memory.
+#[test]
+fn a_sparse_texture_reads_zero_where_nothing_was_written_and_keeps_what_was() {
+    let _one_at_a_time = sparse_tests_alone();
+    let Some(m) = bridge("a_sparse_texture_reads_zero_where_nothing_was_written_and_keeps_what_was") else { return };
+    drain_sparse(m);
+    let before = m.sparse_stats();
+    let Some(t) = sparse_texture(m, format::mtl::RGBA8_UNORM, 512, 1, 10) else { return };
+    let memory = Memory::new(4 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    const BACK: u64 = 2 << 20;
+    let level_size = |l: u32| (512u32 >> l).max(1);
+    let mut s = Stream::default();
+    let mut at = 0u64;
+    for l in 3..10u32 {
+        let n = level_size(l);
+        let bytes = u64::from(n * n * 4);
+        memory.bytes()[at as usize..(at + bytes) as usize].fill(l as u8 * 20 + 1);
+        s.upload(w.handle, at, u64::from(n * 4), bytes, t.handle, l, 0, [0; 3], [n, n, 1]);
+        at += bytes;
+    }
+    s.barrier();
+    let mut back = BACK;
+    let mut spans = Vec::new();
+    for l in 0..10u32 {
+        let n = level_size(l);
+        let bytes = u64::from(n * n * 4);
+        s.download(t.handle, l, 0, [0; 3], [n, n, 1], w.handle, back, u64::from(n * 4), bytes);
+        spans.push((back as usize, (back + bytes) as usize));
+        back += bytes;
+    }
+    memory.bytes()[BACK as usize..].fill(0xee);
+    submit_and_wait(m, &mut s);
+    assert_eq!(m.errors(), 0);
+    for (l, &(a, b)) in spans.iter().enumerate() {
+        let want = if l < 3 { 0 } else { l as u8 * 20 + 1 };
+        assert!(memory.bytes()[a..b].iter().all(|&x| x == want), "mip {l} reads {:#x}, not {want:#x}", memory.bytes()[a]);
+    }
+    let after = m.sparse_stats();
+    // 512 x 512 RGBA8 in 64 x 64 tiles has its tail from mip 4: mip 3 and the tail.
+    assert_eq!(after.maps - before.maps, 2, "only the written subresources are mapped");
+    assert_eq!(after.mapped_bytes - before.mapped_bytes, 2 * 16384, "one tile for mip 3, one for the tail");
+    assert!(after.dense_bytes - before.dense_bytes >= 512 * 512 * 4, "its size as an ordinary texture is counted");
+    m.release(t.handle);
+    m.release(w.handle);
+}
+
+/// The placement heaps cost what is mapped: a subresource of a shared
+/// heap's size (1 MiB) or more has a heap of exactly its size, which is
+/// released when the texture goes; a smaller one shares a 1 MiB heap.
+#[test]
+fn sparse_heaps_are_sized_to_what_is_mapped() {
+    let _one_at_a_time = sparse_tests_alone();
+    let Some(m) = bridge("sparse_heaps_are_sized_to_what_is_mapped") else { return };
+    drain_sparse(m);
+    if std::env::var_os("MACBOX_TEX_SPARSE_HEAP_KB").is_some() {
+        eprintln!("MACBOX_TEX_SPARSE_HEAP_KB is set: the default heap sizes are not what runs");
+        return;
+    }
+    const TILE: u64 = 16384;
+    const MIB: u64 = 1 << 20;
+    let Some(t) = sparse_texture(m, format::mtl::RGBA8_UNORM, 1024, 1, 11) else { return };
+    let memory = Memory::new(8 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    memory.bytes()[..(4 << 20) as usize].fill(0x5a);
+    let before = m.sparse_stats();
+    // Mip 0: 1024 x 1024 RGBA8 is 256 tiles of 64 x 64 texels, 4 MiB.
+    let mut s = Stream::default();
+    s.upload(w.handle, 0, 4096, 4 << 20, t.handle, 0, 0, [0; 3], [1024, 1024, 1]);
+    submit_and_wait(m, &mut s);
+    assert_eq!(m.errors(), 0);
+    let big = m.sparse_stats();
+    assert_eq!(big.mapped_bytes - before.mapped_bytes, 256 * TILE);
+    assert_eq!(big.heap_bytes - before.heap_bytes, 256 * TILE, "a heap of exactly the subresource's size");
+    assert_eq!(big.heaps - before.heaps, 1);
+    // Mip 2: 256 x 256 is 16 tiles, from a shared 1 MiB heap (a new one, or
+    // one an earlier test left with room).
+    let mut s = Stream::default();
+    s.upload(w.handle, 0, 1024, 256 * 1024, t.handle, 2, 0, [0; 3], [256, 256, 1]);
+    s.barrier();
+    s.download(t.handle, 0, 0, [0; 3], [1024, 1, 1], w.handle, 5 << 20, 4096, 4096);
+    s.download(t.handle, 2, 0, [0; 3], [256, 1, 1], w.handle, 6 << 20, 1024, 1024);
+    submit_and_wait(m, &mut s);
+    assert_eq!(m.errors(), 0);
+    assert!(memory.bytes()[5 << 20..(5 << 20) + 4096].iter().all(|&x| x == 0x5a), "mip 0 keeps its texels");
+    assert!(memory.bytes()[6 << 20..(6 << 20) + 1024].iter().all(|&x| x == 0x5a), "mip 2 holds its upload");
+    let small = m.sparse_stats();
+    assert_eq!(small.mapped_bytes - big.mapped_bytes, 16 * TILE);
+    let grew = small.heap_bytes - big.heap_bytes;
+    assert!(grew == 0 || grew == MIB, "a small subresource takes a shared 1 MiB heap at most, not {grew}");
+    // The texture goes: its tiles are free once its Metal object is gone and
+    // a submission has run; its own heap is then kept as a spare (up to
+    // MACBOX_TEX_SPARSE_SPARE_MB) or released.
+    m.release(t.handle);
+    let freed = settle_sparse(m, |st| st.mapped_bytes + (256 + 16) * TILE <= small.mapped_bytes);
+    assert_eq!(small.mapped_bytes - freed.mapped_bytes, (256 + 16) * TILE);
+    let Some(u) = sparse_texture(m, format::mtl::RGBA8_UNORM, 256, 1, 3) else { return };
+    let mut s = Stream::default();
+    s.upload(w.handle, 0, 1024, 256 * 1024, u.handle, 0, 0, [0; 3], [256, 256, 1]);
+    submit_and_wait(m, &mut s);
+    assert_eq!(m.errors(), 0);
+    let after = m.sparse_stats();
+    assert!(after.heap_bytes <= small.heap_bytes + MIB, "no heap beyond a shared one was made: {small:?} {after:?}");
+    // A texture of the first one's size takes the spare 4 MiB heap again,
+    // or a new one if it was released: never both.
+    let Some(v) = sparse_texture(m, format::mtl::RGBA8_UNORM, 1024, 1, 11) else { return };
+    let mut s = Stream::default();
+    s.upload(w.handle, 0, 4096, 4 << 20, v.handle, 0, 0, [0; 3], [1024, 1024, 1]);
+    s.barrier();
+    s.download(v.handle, 0, 0, [0; 3], [1024, 1, 1], w.handle, 5 << 20, 4096, 4096);
+    memory.bytes()[5 << 20..(5 << 20) + 4096].fill(0);
+    submit_and_wait(m, &mut s);
+    assert_eq!(m.errors(), 0);
+    assert!(memory.bytes()[5 << 20..(5 << 20) + 4096].iter().all(|&x| x == 0x5a), "a reused heap holds the new upload");
+    let again = m.sparse_stats();
+    if again.released == small.released {
+        assert_eq!(again.heap_bytes, after.heap_bytes, "the spare heap of that size was reused: {after:?} {again:?}");
+    } else {
+        assert!(again.heap_bytes <= after.heap_bytes + 256 * TILE, "one heap at most is made again: {after:?} {again:?}");
+    }
+    m.release(v.handle);
+    m.release(u.handle);
+    m.release(w.handle);
+}
+
+/// Tiles of a placement heap keep what the texture they were mapped to
+/// last held: a sparse subresource mapped for a write that covers part of
+/// it must read zero elsewhere, as an ordinary texture never written does.
+/// Then a whole-subresource zero upload with `sparse_unmap` gives its tiles
+/// back, it still reads zero, and writing it again maps it again.
+#[test]
+fn a_partly_written_sparse_subresource_reads_zero_elsewhere_and_unmaps_when_zeroed() {
+    let _one_at_a_time = sparse_tests_alone();
+    let Some(m) = bridge("a_partly_written_sparse_subresource_reads_zero_elsewhere_and_unmaps_when_zeroed") else { return };
+    drain_sparse(m);
+    let memory = Memory::new(1 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    const IMAGE: u64 = 256 * 256 * 4;
+    const BACK: u64 = 512 << 10;
+    // Leave stale texels in heap tiles: write a whole mip, then let it go.
+    let Some(a) = sparse_texture(m, format::mtl::RGBA8_UNORM, 256, 1, 3) else { return };
+    memory.bytes()[..IMAGE as usize].fill(0xab);
+    let mut s = Stream::default();
+    s.upload(w.handle, 0, 1024, IMAGE, a.handle, 0, 0, [0; 3], [256, 256, 1]);
+    submit_and_wait(m, &mut s);
+    let mapped = m.sparse_stats().mapped_bytes;
+    m.release(a.handle);
+    let freed = settle_sparse(m, |st| st.mapped_bytes + 16 * 16384 <= mapped);
+    assert_eq!(mapped - freed.mapped_bytes, 16 * 16384, "a released sparse texture's tiles are free again");
+
+    let Some(b) = sparse_texture(m, format::mtl::RGBA8_UNORM, 256, 1, 3) else { return };
+    memory.bytes()[..IMAGE as usize].fill(0x11);
+    let mut s = Stream::default();
+    s.upload(w.handle, 0, 1024, 64 * 1024, b.handle, 0, 0, [0; 3], [256, 64, 1]);
+    s.barrier();
+    s.download(b.handle, 0, 0, [0; 3], [256, 256, 1], w.handle, BACK, 1024, IMAGE);
+    submit_and_wait(m, &mut s);
+    assert_eq!(m.errors(), 0);
+    let back = &memory.bytes()[BACK as usize..(BACK + IMAGE) as usize];
+    assert!(back[..64 * 1024].iter().all(|&x| x == 0x11), "the rows written");
+    assert!(back[64 * 1024..].iter().all(|&x| x == 0), "the rest of a newly mapped subresource reads zero, not stale tiles");
+
+    let before = m.sparse_stats();
+    memory.bytes()[..IMAGE as usize].fill(0);
+    let mut s = Stream::default();
+    s.upload(w.handle, 0, 1024, IMAGE, b.handle, 0, 0, [0; 3], [256, 256, 1]);
+    s.sparse_unmap(b.handle, 0, 0);
+    submit_and_wait(m, &mut s);
+    let mut s = Stream::default();
+    memory.bytes()[BACK as usize..(BACK + IMAGE) as usize].fill(0xee);
+    s.download(b.handle, 0, 0, [0; 3], [256, 256, 1], w.handle, BACK, 1024, IMAGE);
+    submit_and_wait(m, &mut s);
+    let after = m.sparse_stats();
+    assert_eq!(after.unmaps - before.unmaps, 1);
+    assert_eq!(before.mapped_bytes - after.mapped_bytes, 16 * 16384, "the 16 tiles of mip 0 went back");
+    assert!(memory.bytes()[BACK as usize..(BACK + IMAGE) as usize].iter().all(|&x| x == 0), "unmapped, it reads zero");
+
+    memory.bytes()[..IMAGE as usize].fill(0x22);
+    let mut s = Stream::default();
+    s.upload(w.handle, 0, 1024, IMAGE, b.handle, 0, 0, [0; 3], [256, 256, 1]);
+    s.barrier();
+    s.download(b.handle, 0, 0, [0; 3], [256, 256, 1], w.handle, BACK, 1024, IMAGE);
+    submit_and_wait(m, &mut s);
+    assert_eq!(m.sparse_stats().maps - after.maps, 1, "written again, it is mapped again");
+    assert!(memory.bytes()[BACK as usize..(BACK + IMAGE) as usize].iter().all(|&x| x == 0x22));
+    assert_eq!(m.errors(), 0);
+    m.release(b.handle);
+    m.release(w.handle);
+}
+
+/// A block-compressed sparse 2D array: slices map on their own, a slice's
+/// mip tail (several levels in one tile) reads zero in the levels nothing
+/// wrote, and a texture copy into a sparse texture (a GPU write) maps its
+/// destination and leaves the rest of it zero.
+#[test]
+fn a_compressed_sparse_array_maps_slices_tails_and_copy_destinations_alone() {
+    let _one_at_a_time = sparse_tests_alone();
+    let Some(m) = bridge("a_compressed_sparse_array_maps_slices_tails_and_copy_destinations_alone") else { return };
+    drain_sparse(m);
+    let Some(t) = sparse_texture(m, format::mtl::BC1_RGBA, 256, 4, 9) else { return };
+    let memory = Memory::new(1 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    // BC1: 8 bytes a 4 x 4 block. Level 0: 64 x 64 blocks; level 3 (32 x 32): 8 x 8.
+    let (row0, image0) = (64u64 * 8, 64u64 * 64 * 8);
+    let (row3, image3) = (8u64 * 8, 8u64 * 8 * 8);
+    memory.bytes()[..image0 as usize].fill(0x5a);
+    memory.bytes()[0x1_0000..0x1_0000 + image3 as usize].fill(0x3c);
+    let mut s = Stream::default();
+    s.upload(w.handle, 0, row0, image0, t.handle, 0, 2, [0; 3], [256, 256, 1]);
+    s.upload(w.handle, 0x1_0000, row3, image3, t.handle, 3, 1, [0; 3], [32, 32, 1]);
+    s.barrier();
+    // A 64 x 64 texel copy from slice 2 into slice 0 at (64, 64).
+    s.copy_texture((t.handle, 0, 2), [0; 3], [64, 64, 1], (t.handle, 0, 0), [64, 64, 0]);
+    s.barrier();
+    const BACK: u64 = 0x4_0000;
+    let reads: [(u32, u32, u32, u64, u64); 6] =
+        [(2, 0, 256, row0, image0), (0, 0, 256, row0, image0), (1, 3, 32, row3, image3), (1, 2, 64, 16 * 8, 16 * 16 * 8), (3, 3, 32, row3, image3), (1, 0, 256, row0, image0)];
+    let mut at = BACK;
+    let mut spans = Vec::new();
+    for &(slice, level, n, row, image) in &reads {
+        s.download(t.handle, level, slice, [0; 3], [n, n, 1], w.handle, at, row, image);
+        spans.push((at as usize, (at + image) as usize));
+        at += image;
+    }
+    memory.bytes()[BACK as usize..at as usize].fill(0xee);
+    submit_and_wait(m, &mut s);
+    assert_eq!(m.errors(), 0);
+    let b = memory.bytes();
+    let read = |k: usize| &b[spans[k].0..spans[k].1];
+    assert!(read(0).iter().all(|&x| x == 0x5a), "slice 2, level 0: written");
+    assert!(read(2).iter().all(|&x| x == 0x3c), "slice 1, level 3 (in the tail): written");
+    assert!(read(3).iter().all(|&x| x == 0), "slice 1, level 2: shares nothing written");
+    assert!(read(4).iter().all(|&x| x == 0), "slice 3: nothing written");
+    assert!(read(5).iter().all(|&x| x == 0), "slice 1, level 0: nothing written");
+    // Slice 0, level 0: blocks 16..32 of rows 16..32 hold the copy, the rest zero.
+    let copied = read(1);
+    for by in 0..64usize {
+        for bx in 0..64usize {
+            let inside = (16..32).contains(&bx) && (16..32).contains(&by);
+            let block = &copied[(by * 64 + bx) * 8..(by * 64 + bx) * 8 + 8];
+            assert!(block.iter().all(|&x| x == if inside { 0x5a } else { 0 }), "slice 0 block ({bx}, {by}) after the copy");
+        }
+    }
+    m.release(t.handle);
+    m.release(w.handle);
+}
+
+/// Through MacBox's own upload path (`MACBOX_TEX_SPARSE=1`): a title
+/// texture whose fine mips hold zeros gets memory only for the mips with
+/// data, reads as before, and a mip the title clears again gives its
+/// memory back.
+#[test]
+fn a_title_texture_with_empty_fine_mips_maps_only_the_mips_it_fills() {
+    let _one_at_a_time = sparse_tests_alone();
+    let Some(m) = bridge("a_title_texture_with_empty_fine_mips_maps_only_the_mips_it_fills") else { return };
+    drain_sparse(m);
+    const RGBA8_UNORM: u32 = 28;
+    texture::SPARSE_FOR_TESTS.with(|f| f.set(Some(true)));
+    let resource = crate::resource::test_texture_mips(256, 256, RGBA8_UNORM, 0, 9);
+    let t = texture::texture(resource).expect("Metal texture");
+    texture::SPARSE_FOR_TESTS.with(|f| f.set(None));
+    if !t.sparse {
+        eprintln!("placement sparse textures are not available here; nothing to check");
+        return;
+    }
+    let (memory, desc) = crate::resource::texture_memory(resource).expect("title memory");
+    let len = (0..t.mips as usize).map(|sub| t.span_of(sub).1).max().unwrap();
+    // SAFETY: the texture's memory, `len` bytes from its start.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(memory.cast_mut(), len) };
+    bytes.fill(0);
+    for mip in 2..t.mips as usize {
+        let (a, b) = t.span_of(mip);
+        for (i, x) in bytes[a..b].iter_mut().enumerate() {
+            *x = (i % 251) as u8 + 1;
+        }
+    }
+    assert_eq!(desc.mip_levels, 9);
+    let out = Memory::new(1 << 20);
+    let w = m.wrap(out.at, out.len).unwrap();
+    let read = |frame: u64| -> (Vec<u8>, Vec<u8>) {
+        let mut s = Stream::default();
+        let staging = t.refresh(frame, &mut s);
+        s.barrier();
+        s.download(t.handle, 0, 0, [0; 3], [256, 256, 1], w.handle, 0, 1024, 256 * 1024);
+        s.download(t.handle, 2, 0, [0; 3], [64, 64, 1], w.handle, 0x8_0000, 256, 64 * 256);
+        out.bytes().fill(0xee);
+        submit_and_wait(m, &mut s);
+        drop(staging);
+        (out.bytes()[..256 * 1024].to_vec(), out.bytes()[0x8_0000..0x8_0000 + 64 * 256].to_vec())
+    };
+    let before = m.sparse_stats();
+    let (mip0, mip2) = read(1);
+    let after = m.sparse_stats();
+    assert!(mip0.iter().all(|&x| x == 0), "mip 0 is zero in the title's memory and reads zero");
+    assert!(mip2.iter().any(|&x| x != 0), "mip 2 holds the title's texels");
+    // 256 x 256 RGBA8 has its tail from mip 3: mip 2 and the tail are mapped, mips 0 and 1 not.
+    assert_eq!(after.maps - before.maps, 2, "only the mips with data take memory");
+    assert_eq!(m.errors(), 0);
+    let (a, b) = t.span_of(2);
+    bytes[a..b].fill(0);
+    let (_, mip2) = read(2);
+    let later = m.sparse_stats();
+    assert!(mip2.iter().all(|&x| x == 0), "cleared by the title, mip 2 reads zero");
+    assert_eq!(later.unmaps - after.unmaps, 1, "and gives its tile back");
+    assert_eq!(m.errors(), 0);
+    m.release(w.handle);
+}
+
+/// A target over a physical section's memory, as `MACBOX_TARGETS_IN_TITLE=1`
+/// makes them: a texture placed in the section's placement heap at the
+/// title's bytes.
+fn placed(m: &Metal, place: Handle, format: u64, size: u32, offset: u64, limit: u64) -> Option<Object> {
+    m.texture(TextureArgs {
+        kind: texture::kind::TWO,
+        format,
+        width: u64::from(size),
+        height: u64::from(size),
+        usage: 1 | 4 | 0x10,
+        storage: 2,
+        place,
+        place_offset: offset,
+        place_limit: limit,
+        ..Default::default()
+    })
+}
+
+/// `MACBOX_TARGETS_IN_TITLE=1`: a colour and a depth target placed in a
+/// physical section's heap are drawn into and read like any other, their
+/// bytes are in the section's memory within what the title gave them and
+/// nowhere else, and a place Metal cannot use (too small, misaligned, past
+/// the end, not a section) makes nothing, so the caller makes the target in
+/// memory of its own.
+#[test]
+fn a_target_placed_in_a_section_draws_into_the_sections_memory_and_nowhere_else() {
+    let Some(m) = bridge("a_target_placed_in_a_section_draws_into_the_sections_memory_and_nowhere_else") else { return };
+    const MIB: usize = 1 << 20;
+    let section = m.new_placement_buffer(4 * MIB).expect("a section in a placement heap");
+    // SAFETY: the buffer's CPU view, ours until it is released; read only
+    // when the GPU is done.
+    let title = unsafe { std::slice::from_raw_parts_mut(section.cpu as *mut u8, 4 * MIB) };
+    title.fill(0xa5);
+    let (size, texels) = (256u32, 256 * 256usize);
+    let color = placed(m, section.handle, format::mtl::RGBA8_UNORM, size, MIB as u64, MIB as u64).expect("a colour target in the section");
+    let depth =
+        placed(m, section.handle, format::mtl::DEPTH32_FLOAT, size, 2 * MIB as u64, MIB as u64).expect("a depth target in the section");
+
+    let memory = Memory::new(MIB);
+    let wrapped = m.wrap(memory.at, memory.len).expect("wrap");
+    memory.bytes().fill(0xee);
+    let errors_before = m.errors();
+    let mut s = Stream::default();
+    let clear = |texture| stream::Attachment { texture, load: 1, store: 0, ..Default::default() };
+    s.pass(&[(clear(color.handle), [1.0, 0.0, 1.0, 1.0])], Some((clear(depth.handle), 0.75)), None, (size, size), 1, 1);
+    s.end_pass();
+    s.barrier();
+    let (row, image) = (u64::from(size) * 4, (texels * 4) as u64);
+    s.download(color.handle, 0, 0, [0; 3], [size, size, 1], wrapped.handle, 0, row, image);
+    s.download(depth.handle, 0, 0, [0; 3], [size, size, 1], wrapped.handle, image, row, image);
+    submit_and_wait(m, &mut s);
+    assert_eq!(m.errors(), errors_before, "drawing into placed targets made GPU errors");
+    let words = memory.words();
+    assert!(words[..texels].iter().all(|&x| x == 0xffff_00ff), "the colour target reads what was drawn: {:#x}", words[0]);
+    assert!(words[texels..2 * texels].iter().all(|&x| x == 0.75f32.to_bits()), "the depth target reads what was drawn");
+
+    // The section's memory: untouched outside the two megabytes given.
+    assert!(title[..MIB].iter().all(|&x| x == 0xa5), "bytes before the colour target changed");
+    assert!(title[3 * MIB..].iter().all(|&x| x == 0xa5), "bytes after the depth target changed");
+    // Inside, Metal's bytes: every colour texel is there once (a5 is not in
+    // the clear value); a cleared depth target is held packed, so only
+    // some of its megabyte changes.
+    let changed = |range: std::ops::Range<usize>| title[range].iter().filter(|&&x| x != 0xa5).count();
+    assert!(changed(MIB..2 * MIB) >= texels * 4, "the colour target's texels are in the section: {}", changed(MIB..2 * MIB));
+    assert!(changed(2 * MIB..3 * MIB) > 0, "the depth target's bytes are in the section");
+
+    // Places Metal cannot use make nothing.
+    let rgba = format::mtl::RGBA8_UNORM;
+    assert!(placed(m, section.handle, rgba, size, MIB as u64, 4096).is_none(), "less room than Metal's size");
+    assert!(placed(m, section.handle, rgba, size, MIB as u64 + 1, MIB as u64).is_none(), "a misaligned offset");
+    assert!(placed(m, section.handle, rgba, size, (4 * MIB - 65536) as u64, MIB as u64).is_none(), "past the section's end");
+    let plain = m.new_buffer(MIB).expect("a buffer in no placement heap");
+    assert!(placed(m, plain.handle, rgba, size, 0, MIB as u64).is_none(), "no section and no linear row");
+    // And the same texture is then made in memory of its own.
+    let own = m
+        .texture(TextureArgs {
+            kind: texture::kind::TWO,
+            format: rgba,
+            width: u64::from(size),
+            height: u64::from(size),
+            usage: 1 | 4 | 0x10,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("the target in memory of its own");
+    assert_eq!(m.errors(), errors_before);
+    for handle in [own.handle, color.handle, depth.handle, plain.handle, wrapped.handle, section.handle] {
+        m.release(handle);
+    }
+}
+
+/// `MACBOX_TARGETS_SCATTERED=1`: a linear texture over title memory wrapped
+/// with no copy is drawn into, and the title's memory then holds its rows.
+#[test]
+fn a_linear_target_over_wrapped_title_memory_draws_into_that_memory() {
+    let Some(m) = bridge("a_linear_target_over_wrapped_title_memory_draws_into_that_memory") else { return };
+    const MIB: usize = 1 << 20;
+    let title = Memory::new(2 * MIB);
+    title.bytes().fill(0xa5);
+    let over = m.wrap(title.at, title.len).expect("wrap");
+    let size = 256u32;
+    let linear = |row: u64, limit: u64| {
+        m.texture(TextureArgs {
+            kind: texture::kind::TWO,
+            format: format::mtl::RGBA8_UNORM,
+            width: u64::from(size),
+            height: u64::from(size),
+            usage: 1 | 4 | 0x10,
+            storage: 2,
+            place: over.handle,
+            place_offset: 65536,
+            place_limit: limit,
+            place_row: row,
+            ..Default::default()
+        })
+    };
+    assert!(linear(0, MIB as u64).is_none(), "no row: not a linear texture");
+    assert!(linear(u64::from(size) * 4, 4096).is_none(), "less room than its rows");
+    let t = linear(u64::from(size) * 4, MIB as u64).expect("a linear target over the wrap");
+    let errors_before = m.errors();
+    let mut s = Stream::default();
+    let clear = stream::Attachment { texture: t.handle, load: 1, store: 0, ..Default::default() };
+    s.pass(&[(clear, [1.0, 0.0, 1.0, 1.0])], None, None, (size, size), 1, 1);
+    s.end_pass();
+    submit_and_wait(m, &mut s);
+    assert_eq!(m.errors(), errors_before, "drawing into the linear target made GPU errors");
+    let bytes = title.bytes();
+    assert!(bytes[..65536].iter().all(|&x| x == 0xa5), "bytes before the target changed");
+    let texels = (size * size * 4) as usize;
+    // Rows of 1024 bytes need no padding: the image is contiguous.
+    assert!(bytes[65536..65536 + texels].as_chunks::<4>().0.iter().all(|p| *p == [0xff, 0, 0xff, 0xff]), "the title's memory holds the rows drawn");
+    assert!(bytes[65536 + MIB..].iter().all(|&x| x == 0xa5), "bytes after what the title gave changed");
+    m.release(t.handle);
+    m.release(over.handle);
 }

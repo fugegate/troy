@@ -98,6 +98,12 @@ fn max_min_known(h: Host, max: bool, a: u32, b: u32, constant: Option<usize>) ->
         });
     }
     let k = if constant == Some(1) { b } else { a };
+    let other = if constant == Some(1) { a } else { b };
+    if k == if max { 0 } else { SIGN } {
+        let o = f32::from_bits(other);
+        let past = if max { o >= f32::MIN_POSITIVE } else { o <= -f32::MIN_POSITIVE };
+        return Some(if past { other } else { k });
+    }
     if k & EXP == 0 {
         return None;
     }
@@ -140,6 +146,48 @@ fn from_ints() -> Vec<u32> {
         .collect();
     v.extend([0i32, -1, -2, -255, i32::MIN].iter().map(|&n| (n as f32).to_bits()));
     v
+}
+
+/// `Lower::max_min_flushed`: of operands the host finds equal, their bits
+/// and-ed (max) or or-ed (min); else the host's result, an operand's own
+/// bits (Apple GPUs return them unflushed).
+fn max_min_flushed(h: Host, max: bool, a: u32, b: u32) -> u32 {
+    let (x, y) = (h.input(a), h.input(b));
+    match (is_nan(a), is_nan(b)) {
+        (true, _) => b,
+        (false, true) => a,
+        _ if x == y => if max { a & b } else { a | b },
+        _ => if (x > y) == max { a } else { b },
+    }
+}
+
+#[test]
+fn a_minimum_or_maximum_without_denormals_gives_the_same_bits() {
+    let operands: Vec<u32> = edges().into_iter().filter(|x| x & EXP != 0 || x & MAGNITUDE == 0).collect();
+    for h in HOSTS {
+        for max in [false, true] {
+            for &a in &operands {
+                for &b in &operands {
+                    let (got, want) = (max_min_flushed(h, max, a, b), max_min(h, max, a, b));
+                    assert!(got == want || is_nan(got) && is_nan(want), "{h:?} max={max} {a:#x} {b:#x}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_minimum_or_maximum_on_a_host_reading_denormals_as_zeros_gives_the_same_bits() {
+    for h in HOSTS.into_iter().filter(|h| h.ftz) {
+        for max in [false, true] {
+            for &a in &edges() {
+                for &b in &edges() {
+                    let (got, want) = (ftz(max_min_flushed(h, max, a, b)), max_min(h, max, a, b));
+                    assert!(got == want || is_nan(got) && is_nan(want), "{h:?} max={max} {a:#x} {b:#x}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -434,7 +482,69 @@ fn values_known_flushed_are_not_flushed_again() {
         let all = lowered(&body, both);
         assert!(all.shape.instructions <= fast.shape.instructions.min(on.shape.instructions), "{what}");
     }
-    // Nothing known: the translation without the switch.
+    // Nothing known: the host's own reading of denormals (`Lower::daz`).
     let body = [vop2(V_MAX_F32, 0, vg(2), 1)];
-    assert_eq!(lowered(&body, flush()).dxil, lowered(&body, Mac::default()).dxil);
+    assert!(lowered(&body, flush()).shape.instructions < lowered(&body, Mac::default()).shape.instructions);
+}
+
+// ---- a legacy multiply's zero tests by compares (`clean::DAZ_MUL`) ----
+
+/// `Lower::legacy_mul` with `clean::DAZ_MUL`: each operand tested by the
+/// host's own compare with zero.
+fn legacy_mul_compared(h: Host, a: u32, b: u32) -> u32 {
+    let zero = |x: u32| h.input(x) == 0.0;
+    if zero(a) || zero(b) { 0 } else { h.mul(a, b) }
+}
+
+/// On a host that reads denormals as zeros the compares say what the
+/// exponent bits say, for every pair of edge values: the product is the
+/// one the bit tests give. On a host that does not, a denormal is no
+/// zero to the compare, which is why the form needs `Mac::fast_flush`.
+#[test]
+fn a_legacy_multiply_tested_by_compares_gives_the_same_bits_where_denormals_read_as_zeros() {
+    let mut operands = edges();
+    operands.extend(from_ints());
+    let mut cases = 0;
+    for h in HOSTS.into_iter().filter(|h| h.ftz) {
+        for &a in &operands {
+            for &b in &operands {
+                assert_eq!(legacy_mul_compared(h, a, b), legacy_mul(h, a, b), "{h:?} {a:#x} * {b:#x}");
+                cases += 1;
+            }
+        }
+    }
+    assert!(cases > 1000, "{cases}");
+    let ieee = HOSTS[0];
+    assert!(!ieee.ftz);
+    assert_ne!(legacy_mul_compared(ieee, 1, 0x3F80_0000), legacy_mul(ieee, 1, 0x3F80_0000));
+}
+
+/// The compares are made only with both the bit and `Mac::fast_flush`, and
+/// only for an operand the host's compiler cannot fold (a constant keeps
+/// its test on the bits): three instructions fewer an operand.
+#[test]
+fn a_legacy_multiply_compares_with_zero_only_where_the_host_reads_denormals_as_zeros() {
+    use super::shader::{CleanScope, clean_in_tests};
+    if clean_in_tests() != 0 {
+        return;
+    }
+    let bit = super::clean::DAZ_MUL;
+    let with = |body: &[u32], mac: Mac, passes: u32| {
+        let _scope = CleanScope::new(passes);
+        lowered(body, mac)
+    };
+    let unknowns = [vop2(V_MUL_LEGACY_F32, 0, vg(2), 1)];
+    let plain = with(&unknowns, Mac::default(), 0);
+    assert_eq!(with(&unknowns, Mac::default(), bit).shape.instructions, plain.shape.instructions);
+    let flushed = with(&unknowns, flush(), 0);
+    assert_eq!(flushed.shape.instructions, plain.shape.instructions);
+    let both = with(&unknowns, flush(), bit);
+    // Per operand: a compare for a cast, an `and` and a compare.
+    assert_eq!(both.shape.instructions + 4, plain.shape.instructions);
+    // Exact, so in the tests' set and in the default one.
+    assert_eq!((super::clean::EXACT & bit, super::clean::DEFAULT & bit), (bit, bit));
+    // A constant operand: its test stays on its bits.
+    let constant = [vop2(V_MUL_LEGACY_F32, 0, HALF, 1)];
+    let (off, on) = (with(&constant, flush(), 0), with(&constant, flush(), bit));
+    assert_eq!(on.shape.instructions + 2, off.shape.instructions);
 }

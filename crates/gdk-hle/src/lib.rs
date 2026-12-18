@@ -13,6 +13,8 @@
 
 mod host;
 pub mod modules;
+// macOS port, title-specific: `MACBOX_KBM_PROMPTS` (prompts/mod.rs).
+pub mod prompts;
 mod registry;
 pub mod runtime;
 

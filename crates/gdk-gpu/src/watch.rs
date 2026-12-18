@@ -610,7 +610,7 @@ pub(crate) fn frame_line(frames: f64) -> String {
         tm[11],
         tm[12],
         opened + writable + foreign + other + found,
-        open_line(frames)
+        open_line(frames) + &heap_line(frames)
     )
 }
 
@@ -1620,6 +1620,156 @@ fn hot_open_with_default(value: Option<&str>, default_metal: bool) -> Option<u32
 /// Takes of an open page after which it is guarded again.
 const RECHECK: u32 = 64;
 
+/// mac: `MACBOX_HEAP_OPEN_TAKES=<k>` (`k` from 1 to 16; off by default):
+/// a descriptor-heap page that a title write opened this frame is left
+/// writable at the take that finds it changed and at the next `k - 1`
+/// takes, and guarded again at the `k`-th. The title writes its heap like a
+/// ring: the page at its write head is written again soon after a take
+/// guards it, which is a write fault (about 30 us under Rosetta) and a
+/// protection call each time. Left open, the page stays changed: every heap
+/// sync in the window looks at its records again (a compare of 2,048 keys,
+/// a few us; only records that differ are made), so nothing is missed.
+/// `MACBOX_HEAP_OPEN_AFTER=2` opens only pages written again after a take
+/// this frame (second fault), `1` (the default) at the first.
+/// Returns `(k, after)`.
+fn heap_open() -> Option<(u32, u32)> {
+    #[cfg(test)]
+    if let k @ 1.. = tests::HEAP_OPEN.with(std::cell::Cell::get) {
+        return Some((k, tests::HEAP_OPEN_AFTER.with(std::cell::Cell::get).max(1)));
+    }
+    static K: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        let k = heap_open_rule(
+            std::env::var("MACBOX_HEAP_OPEN_TAKES").ok().as_deref(),
+            std::env::var("MACBOX_HEAP_OPEN_AFTER").ok().as_deref(),
+        );
+        if let Some((k, after)) = k {
+            tracing::info!(
+                k,
+                after,
+                "MACBOX_HEAP_OPEN_TAKES: descriptor-heap pages a title write opened this frame stay open for k takes \
+                 (looked at again at each) before they are guarded again"
+            );
+        }
+        k
+    })
+}
+
+/// `MACBOX_HEAP_OPEN_TAKES` / `MACBOX_HEAP_OPEN_AFTER`'s rule.
+fn heap_open_rule(takes: Option<&str>, after: Option<&str>) -> Option<(u32, u32)> {
+    let k: u32 = takes?.trim().parse().ok().filter(|k| (1..=16).contains(k))?;
+    let after = match after.map(str::trim) {
+        Some("2") => 2,
+        _ => 1,
+    };
+    Some((k, after))
+}
+
+/// What a heap page's open count starts at so that it is guarded again
+/// after `k` takes ([`keep_open`] closes at [`RECHECK`]).
+fn heap_open_start(k: u32) -> u32 {
+    RECHECK.saturating_sub(k.clamp(1, RECHECK))
+}
+
+/// mac (`MACBOX_HEAP_OPEN_AFTER=2`): heap pages written again this frame
+/// after a take guarded them, by frame stamp, as [`FAULTED_PAGES`].
+static REFAULTED_PAGES: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
+
+#[inline]
+fn refaulted_slot(page: usize) -> &'static AtomicU64 {
+    &REFAULTED_PAGES[((page as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 51) as usize % REFAULTED_PAGES.len()]
+}
+
+#[inline]
+fn note_refaulted(page: usize) {
+    let frame = u64::from((crate::frame::current() as u32).wrapping_add(1));
+    refaulted_slot(page).store((frame << 32) | ((page as u64) & 0xFFFF_FFFF), Ordering::Release);
+}
+
+#[inline]
+fn refaulted_this_frame(page: usize, frame: u64) -> bool {
+    let entry = refaulted_slot(page).load(Ordering::Acquire);
+    entry != 0
+        && (entry & 0xFFFF_FFFF) == ((page as u64) & 0xFFFF_FFFF)
+        && ((entry >> 32) as u32).wrapping_sub(1) == frame as u32
+}
+
+/// The heap pages of `changed` (sorted) that [`heap_open`] leaves open.
+fn heap_hot(changed: &[usize], after: u32, frame: u64) -> Vec<usize> {
+    changed
+        .iter()
+        .copied()
+        .filter(|&p| if after >= 2 { refaulted_this_frame(p, frame) } else { faulted_this_frame(p, frame) })
+        .collect()
+}
+
+/// Since the last frame line: heap pages opened by [`heap_open`].
+static HEAP_OPENED: AtomicU64 = AtomicU64::new(0);
+
+/// mac: `MACBOX_HEAP_FAULT_SITES=1` (off by default, log only): the title's
+/// instructions whose writes fault on descriptor-heap pages, counted in a
+/// fixed table the fault handler fills without allocating; the top ones go
+/// with the frame line (raw addresses: the log's `image mapped base` line
+/// gives the title's base). Says whether a few store sites write the heap,
+/// which reporting stores (`MACBOX_HEAP_REPORTS`) would need.
+fn heap_fault_sites() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MACBOX_HEAP_FAULT_SITES"))
+}
+
+const SITES: usize = 64;
+static SITE_RIPS: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
+static SITE_COUNTS: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
+static SITE_OTHER: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn note_site(rip: usize) {
+    let rip = rip as u64;
+    let start = (rip.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize % SITES;
+    for i in 0..8 {
+        let at = (start + i) % SITES;
+        let cur = SITE_RIPS[at].load(Ordering::Relaxed);
+        if cur == rip
+            || (cur == 0
+                && SITE_RIPS[at]
+                    .compare_exchange(0, rip, Ordering::AcqRel, Ordering::Relaxed)
+                    .map_or_else(|now| now == rip, |_| true))
+        {
+            SITE_COUNTS[at].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    SITE_OTHER.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The frame line's part for [`heap_open`] and [`heap_fault_sites`].
+fn heap_line(frames: f64) -> String {
+    let f = frames.max(1.0);
+    let mut out = String::new();
+    if heap_open().is_some() {
+        out += &format!(
+            "; heap pages left open (MACBOX_HEAP_OPEN_TAKES): {:.0} opened a frame",
+            HEAP_OPENED.swap(0, Ordering::Relaxed) as f64 / f
+        );
+    }
+    if heap_fault_sites() {
+        let mut sites: Vec<(u64, u64)> = (0..SITES)
+            .filter_map(|i| {
+                let n = SITE_COUNTS[i].swap(0, Ordering::Relaxed);
+                (n > 0).then(|| (SITE_RIPS[i].load(Ordering::Relaxed), n))
+            })
+            .collect();
+        sites.sort_by(|a, b| b.1.cmp(&a.1));
+        let text: Vec<String> = sites.iter().take(8).map(|(rip, n)| format!("{rip:#x}:{:.1}", *n as f64 / f)).collect();
+        out += &format!(
+            "; heap write-fault sites a frame (MACBOX_HEAP_FAULT_SITES): [{}] other {:.1}",
+            text.join(" "),
+            SITE_OTHER.swap(0, Ordering::Relaxed) as f64 / f
+        );
+    }
+    out
+}
+
 /// Pages open now, and since the last frame line pages opened and closed
 /// and takes of open pages.
 static OPEN_PAGES: AtomicU64 = AtomicU64::new(0);
@@ -1695,6 +1845,8 @@ impl Tracked {
 /// `to_vp` are those (plus aliases) currently in `g.protected` that the caller
 /// must open via [`open_pages_by_stripe`] outside `GUARDS`.
 fn keep_open(g: &mut Guards, whole: &mut Vec<usize>, hot: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    // mac: `MACBOX_HEAP_OPEN_TAKES` lets heap pages in, for `k` takes.
+    let heap_k = heap_open().map(|(k, _)| k);
     let mut opening = Vec::new();
     let mut closing = Vec::new();
     let mut alias_pages_to_open = Vec::new();
@@ -1718,7 +1870,7 @@ fn keep_open(g: &mut Guards, whole: &mut Vec<usize>, hot: &[usize]) -> (Vec<usiz
                     // so multi-texture dynamic pages avoid per-frame fault thrashing.
                     hs.len() <= 64
                         && hs.iter().all(|c| {
-                            c.5 != crate::nmt_pages::Kind::Heap
+                            (c.5 != crate::nmt_pages::Kind::Heap || heap_k.is_some())
                                 && (!c.6.load(Ordering::Acquire)
                                     || !c.1.lock().unwrap_or_else(|e| e.into_inner()).armed(q))
                         })
@@ -1755,7 +1907,19 @@ fn keep_open(g: &mut Guards, whole: &mut Vec<usize>, hot: &[usize]) -> (Vec<usiz
         if g.protected.contains(&p) {
             to_vp.push(p);
         }
-        if g.open.insert(p, AtomicU32::new(0)).is_none() {
+        // A heap page is guarded again after `k` takes, not `RECHECK`.
+        let start = match heap_k {
+            Some(k)
+                if g.holders.get(&p).is_some_and(|hs| {
+                    !hs.is_empty() && hs.iter().all(|c| c.5 == crate::nmt_pages::Kind::Heap)
+                }) =>
+            {
+                HEAP_OPENED.fetch_add(1, Ordering::Relaxed);
+                heap_open_start(k)
+            }
+            _ => 0,
+        };
+        if g.open.insert(p, AtomicU32::new(start)).is_none() {
             OPEN_PAGES.fetch_add(1, Ordering::Relaxed);
             OPEN_COUNTS[0].fetch_add(1, Ordering::Relaxed);
         }
@@ -1976,7 +2140,9 @@ impl Tracked {
         // its last `k` takes and this one (never descriptor heaps, which are
         // synced dozens of times per frame).
         let hot = if self.changed.5 == crate::nmt_pages::Kind::Heap {
-            Vec::new()
+            // mac: `MACBOX_HEAP_OPEN_TAKES`: the pages a title write opened
+            // this frame (nothing without it).
+            heap_open().map(|(_, after)| heap_hot(&pages, after, crate::frame::current())).unwrap_or_default()
         } else {
             let frame = crate::frame::current();
             hot_open()
@@ -2005,7 +2171,8 @@ impl Tracked {
         // lock shared if nothing is to be guarded (all pages already guarded
         // or hot-open), else what Windows says of the pages to guard, asked
         // before the lock is taken for writing.
-        let hot_k = hot_open();
+        // Pages may be open (`MACBOX_HOT_OPEN`, `MACBOX_HEAP_OPEN_TAKES`).
+        let hot_k = hot_open().or(heap_open().map(|(k, _)| k));
         let asked = if crate::nmt_copies::locks() {
             match self.take_guarded(&whole, hot_k.is_some()) {
                 Ok(()) => return split_runs(&pages, from, to, &[]),
@@ -3791,6 +3958,16 @@ fn install() {
                     TM_DIAG[9].fetch_add(1, Ordering::Relaxed);
                     if faulted_this_frame(page, crate::frame::current()) {
                         TM_DIAG[8].fetch_add(1, Ordering::Relaxed);
+                        // mac: `MACBOX_HEAP_OPEN_AFTER=2` (one load without it).
+                        if heap_open().is_some_and(|(_, after)| after >= 2) {
+                            for p in page..end {
+                                note_refaulted(p);
+                            }
+                        }
+                    }
+                    // mac: `MACBOX_HEAP_FAULT_SITES` (one load without it).
+                    if heap_fault_sites() {
+                        note_site(r.ExceptionAddress as usize);
                     }
                     let prev = LAST_HEAP_PAGE.swap(end, Ordering::Relaxed);
                     if prev == page {
@@ -4262,6 +4439,74 @@ pub(crate) mod tests {
     thread_local! {
         /// `MACBOX_HOT_OPEN` for this test thread's takes (0: as the variable).
         pub(super) static HOT_OPEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// `MACBOX_HEAP_OPEN_TAKES` / `_AFTER` for this test thread (0: as the variables).
+        pub(super) static HEAP_OPEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        pub(super) static HEAP_OPEN_AFTER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn heap_open_takes_from_1_to_16() {
+        assert_eq!(heap_open_rule(Some("2"), None), Some((2, 1)));
+        assert_eq!(heap_open_rule(Some(" 16 "), Some("2")), Some((16, 2)));
+        assert_eq!(heap_open_rule(Some("4"), Some("x")), Some((4, 1)));
+        for off in [None, Some(""), Some("0"), Some("17"), Some("yes")] {
+            assert_eq!(heap_open_rule(off, Some("2")), None, "{off:?}");
+        }
+        assert_eq!(heap_open_start(1), RECHECK - 1);
+        assert_eq!(heap_open_start(16), RECHECK - 16);
+    }
+
+    #[test]
+    fn heap_pages_written_this_frame_stay_open_for_k_takes() {
+        HEAP_OPEN.with(|k| k.set(2));
+        HEAP_OPEN_AFTER.with(|a| a.set(1));
+        let p = pool(3);
+        let heap = track_heap(p, 3 * PAGE, true).expect("heap tracked");
+        assert_eq!(heap.take(p, usize::MAX), [(p, p + 3 * PAGE)]);
+        assert!(read_only(p) && read_only(p + PAGE) && read_only(p + 2 * PAGE));
+        // A title write: one fault, then the take that finds it leaves it open.
+        // SAFETY: committed pool page.
+        unsafe { ((p + PAGE + 8) as *mut u8).write_volatile(1) };
+        assert_eq!(heap.take(p, usize::MAX), [(p + PAGE, p + 2 * PAGE)]);
+        assert!(writable(p + PAGE), "opened for k takes");
+        assert!(read_only(p) && read_only(p + 2 * PAGE), "unwritten pages stay guarded");
+        // Written again with no fault: still changed, so the next take sees it.
+        // SAFETY: open now.
+        unsafe { ((p + PAGE + 16) as *mut u8).write_volatile(2) };
+        assert!(!heap.clean(), "an open page stays changed");
+        assert_eq!(heap.take(p, usize::MAX), [(p + PAGE, p + 2 * PAGE)]);
+        assert!(writable(p + PAGE), "open through the k-th take");
+        // The k-th take after it opened guards it again (and still gives it).
+        assert_eq!(heap.take(p, usize::MAX), [(p + PAGE, p + 2 * PAGE)]);
+        assert!(read_only(p + PAGE), "guarded again after k takes");
+        assert!(heap.clean());
+        drop(heap);
+        HEAP_OPEN.with(|k| k.set(0));
+        HEAP_OPEN_AFTER.with(|a| a.set(0));
+        // SAFETY: ours, no tracker holds it.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn heap_open_after_2_waits_for_a_second_write_in_the_frame() {
+        HEAP_OPEN.with(|k| k.set(2));
+        HEAP_OPEN_AFTER.with(|a| a.set(2));
+        let p = pool(2);
+        let heap = track_heap(p, 2 * PAGE, true).expect("heap tracked");
+        let _ = heap.take(p, usize::MAX);
+        // SAFETY: committed pool page (first fault this frame).
+        unsafe { ((p + 8) as *mut u8).write_volatile(1) };
+        assert_eq!(heap.take(p, usize::MAX), [(p, p + PAGE)]);
+        assert!(read_only(p), "one write in the frame: guarded again as before");
+        // SAFETY: a second fault in the same frame.
+        unsafe { ((p + 8) as *mut u8).write_volatile(2) };
+        assert_eq!(heap.take(p, usize::MAX), [(p, p + PAGE)]);
+        assert!(writable(p), "written again after a take: left open");
+        drop(heap);
+        HEAP_OPEN.with(|k| k.set(0));
+        HEAP_OPEN_AFTER.with(|a| a.set(0));
+        // SAFETY: ours, no tracker holds it.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

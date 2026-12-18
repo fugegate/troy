@@ -1996,3 +1996,242 @@ fn runs_across_two_copies_read_both() {
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
+
+/// A pointer chase through title memory (`clean::PAGE_MEMO`): each of 64
+/// threads starts at its id * 4 and loads 64 times, the next offset being
+/// the dword it loaded AND `mask` (with `local`, its offset plus that
+/// dword AND 0xFFC, AND `mask`: mostly the same 64 KiB page); it stores
+/// where it ended. Constants `s[0:1]`: the memory's title address; the
+/// result UAV from the table.
+fn chase_shader(mask: u32, passes: u32, local: bool) -> HostShader {
+    let mut w = vec![s_mov_b32(5, 0x80)]; // s[4:5]: the table at s4
+    w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV
+    w.push(0x3402_0082); // v_lshlrev_b32 v1, 2, v0
+    w.push(0x3420_0082); // v_lshlrev_b32 v16, 2, v0
+    w.push(0xBE94_0380); // s_mov_b32 s20, 0
+    w.push(S_WAITCNT_ALL);
+    // The loop: eight words, or eleven.
+    w.extend(global(12, 2, 1, 0, 0, 0)); // global_load_dword v2, v1, s[0:1]
+    w.push(S_WAITCNT_ALL);
+    if local {
+        w.extend([0x3606_04FF, 0xFFC]); // v_and_b32 v3, 0xFFC, v2
+        w.push(0x4A02_0303); // v_add_nc_u32 v1, v3, v1
+        w.extend([0x3602_02FF, mask]); // v_and_b32 v1, mask, v1
+    } else {
+        w.extend([0x3602_04FF, mask]); // v_and_b32 v1, mask, v2
+    }
+    w.push(0x8014_8114); // s_add_u32 s20, s20, 1
+    w.push(0xBF0A_C014); // s_cmp_lt_u32 s20, 64
+    w.push(if local { 0xBF85_FFF5 } else { 0xBF85_FFF8 }); // s_cbranch_scc1 back to the load
+    w.extend([0xE070_1000, 0x8002_0110]); // buffer_store_dword v1, v16, s[8:11], 0 offen
+    w.push(S_ENDPGM);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 24,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [64, 1, 1],
+        }),
+        code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let _scope = super::shader::CleanScope::new(passes);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let l = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+        atomic_locks: false,
+        atomic_lock_rounds: false,
+        atomic_umax: false,
+        bias_as_gradients: false,
+        host_wave32: true,
+        narrow_waves: false,
+        halves_local: Default::default(),
+        mac: Default::default(),
+        view_marks: false,
+    })
+    .expect("lower");
+    assert!(l.memory);
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: l.dxil,
+        user_data: l.user_data,
+        samplers: l.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: l.root_cbvs,
+        root_srvs: l.root_srvs,
+        root_uavs: l.root_uavs,
+        root_srv_bytes: l.root_srv_bytes,
+        memory: l.memory,
+        memory_writes: l.memory_writes,
+        view_addresses: l.view_addresses,
+        heap: l.heap,
+        heap_writes: l.heap_writes,
+        view_marks: l.view_marks,
+        host_reads: Default::default(),
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+    }
+    shader
+}
+
+/// The page table for one copy of `pages` 64 KiB pages at [`TITLE`] whose
+/// views are at heap index `view` (null pair at `null`).
+fn page_table_of(view: u32, null: u32, pages: u32) -> Vec<u32> {
+    let mut t = page_table(view, null);
+    let lo = TITLE as u32;
+    for p in 0..pages {
+        let entry = 4096 + 2 * (4096 + ((lo >> 16) + p & 0xFFF) as usize);
+        t[entry..entry + 2].copy_from_slice(&[view, lo]);
+    }
+    t
+}
+
+/// Runs [`chase_shader`] for `mask` over memory of `pages` pages on each
+/// hardware adapter, `groups` groups at a time: each thread's end and the
+/// fastest of five runs' time.
+fn chase(shader: &HostShader, memory: &[u32], pages: u32, groups: u32) -> Vec<(String, Vec<u32>, std::time::Duration)> {
+    let mut out = Vec::new();
+    for (adapter, host) in &Host::each_hardware() {
+        let (root, pso) = host.compute_pipeline(shader).expect("pipeline");
+        let mut ud = vec![0u32; shader.user_data_dwords() as usize];
+        for u in &shader.user_data {
+            if u.root == RootType::Constants {
+                ud[u.index as usize] = [TITLE as u32, (TITLE >> 32) as u32, 0, 0][u.dword as usize];
+            }
+        }
+        let mut best = std::time::Duration::MAX;
+        let mut ends = Vec::new();
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let r = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud.clone())),
+                            (1, Root::View { srv: true, data: page_table_of(1, 3, pages) }),
+                            (2, Root::Uav(2 * 4096 / 32)),
+                        ],
+                        views: &[View::RawUav(64), View::Memory(memory), View::Pair, View::NullPair, View::Pair],
+                        samplers: &[],
+                        groups: [groups, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{adapter}: {e}"));
+            best = best.min(start.elapsed());
+            ends = r[0].clone();
+        }
+        out.push((adapter.clone(), ends, best));
+    }
+    out
+}
+
+/// With the page memo every thread ends where the console's chase ends,
+/// as without it, over one page (every walk after the first a memo hit)
+/// and over 64 pages (mostly other pages), on every hardware adapter.
+#[test]
+fn page_memo_chases_end_where_the_console_does_on_every_gpu() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (pages, local) in [(1u32, false), (64, false), (64, true)] {
+        let (memory, mask, want) = chase_memory(pages, local);
+        for passes in [0, super::clean::PAGE_MEMO, super::clean::EXACT | super::clean::PAGE_MEMO] {
+            let shader = chase_shader(mask, passes, local);
+            for (adapter, ends, _) in chase(&shader, &memory, pages, 4) {
+                assert_eq!(ends[..64], want[..], "{adapter}: {pages} pages, {local}, passes {passes:#x}");
+            }
+        }
+    }
+}
+
+/// Memory of `pages` pages of offsets (each dword the next offset, AND the
+/// mask), the mask, and each thread's end as the console's chase gives it.
+fn chase_memory(pages: u32, local: bool) -> (Vec<u32>, u32, Vec<u32>) {
+    let dwords = pages as usize * 16384;
+    let mask = (pages * 65536 - 1) & !3;
+    let mut x = 0x1234_5678u32;
+    let memory: Vec<u32> = (0..dwords)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        })
+        .collect();
+    let want = (0..64u32)
+        .map(|t| {
+            let mut a = t * 4;
+            for _ in 0..64 {
+                let v = memory[a as usize / 4];
+                a = if local { a.wrapping_add(v & 0xFFC) & mask } else { v & mask };
+            }
+            a
+        })
+        .collect();
+    (memory, mask, want)
+}
+
+/// What the page memo saves: the chase over one page and over 64, with
+/// and without it, 512 and 8,192 groups (the difference leaves a run's
+/// fixed costs out). Run with `--ignored --nocapture` on a Mac.
+#[test]
+#[ignore = "timing; run by hand"]
+fn page_memo_timing() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (pages, local) in [(1u32, false), (64, false), (512, false), (64, true), (512, true)] {
+        let (memory, mask, want) = chase_memory(pages, local);
+        for (label, passes) in [("walked", super::clean::DEFAULT), ("memo", super::clean::DEFAULT | super::clean::PAGE_MEMO)] {
+            let shader = chase_shader(mask, passes, local);
+            let small = chase(&shader, &memory, pages, 512);
+            let big = chase(&shader, &memory, pages, 8192);
+            for ((adapter, ends, t0), (_, ends1, t1)) in small.into_iter().zip(big) {
+                assert_eq!(ends[..64], want[..], "{adapter}");
+                assert_eq!(ends1[..64], want[..], "{adapter}");
+                let per = t1.saturating_sub(t0).as_secs_f64() * 1e9 / (8192.0 - 512.0);
+                eprintln!(
+                    "TIMING {adapter}: {pages} pages, local {local}, {label}: 512 groups {t0:.2?}, 8,192 groups {t1:.2?}: {per:.0} ns a group of 64 threads (64 loads each)"
+                );
+            }
+        }
+    }
+}

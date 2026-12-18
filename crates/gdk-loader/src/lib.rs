@@ -54,8 +54,8 @@ mod windows;
 pub use crash::save_on_crash;
 #[cfg(windows)]
 pub use crash::{
-    locate, log_crash, log_crashes_to, nop_clwb_loops, note_title_output, report_crashes,
-    report_unhandled,
+    AddressNote, locate, log_crash, log_crashes_to, nop_clwb_loops, note_addresses_with,
+    note_title_output, report_crashes, report_unhandled,
 };
 #[cfg(windows)]
 pub use patch::patch_code;

@@ -92,15 +92,56 @@
 //! (`lower::lds_rounds::met_with`), and a first-lane read under a narrowed
 //! EXEC (the base the bin's atomic returned) by the console's EXEC as a
 //! ballot and that lane's value.
+//!
+//! # Group skips
+//!
+//! Mac (`Options::halves_group_skip`, off unless asked for). The walked
+//! form runs every left-out region in every thread of the group, also where
+//! no thread is in the EXEC its skip tested: two programs of the title's
+//! ray chain walk 18 and 19 regions (their material and light branches) to reach a whole-wave minimum and maximum, a
+//! wave's lane counts and a wave-wide atomic append, and ran some ten times
+//! as long as their half-local form. With the switch each such skip is kept
+//! as a branch the whole group takes together ([`group_skipped`]): round
+//! the region when no thread of the group is in the tested EXEC, else into
+//! it with every thread, as walked (`lockstep::GroupCond::AnyTrueUnmasked`,
+//! each host wave's ballot met at a group barrier, `Lower::lockstep_stay`).
+//!
+//! Why each lane does what it did on the console:
+//!
+//! * the group goes in: every thread walks the region as in the walked
+//!   form, which [`idle`] checks again on this form (the per-lane form
+//!   takes the kept branches' edges as carrying no lane's condition,
+//!   `structure::structure_lockstep`);
+//! * the group goes round: no thread of it is in the tested EXEC, so no
+//!   console wave of the group had a lane there and each went round too.
+//!
+//! What every barrier needs, that every thread of the group meets it: a
+//! kept branch's decision is made in a block the group runs together (the
+//! lowering refuses the form otherwise), and so are the hand-overs in its
+//! region: blocks every thread runs once in the walked program, which in
+//! this one every thread runs once or none does (`lockstep::Plan::blocks`),
+//! or blocks `lower::together` and `lds_rounds::met_with` find with the
+//! kept branches taken as decided for the group (`lockstep::Plan::decided`).
+//! A form any check refuses is walked as before.
+//!
+//! What it costs: two group barriers and a dword a host wave for each kept
+//! branch, where the walked form had none.
 
 use super::*;
 use crate::gfx10::Fields;
 use crate::ir::walk::Skip;
-use crate::ir::{EXEC, Reg};
+use crate::ir::{EXEC, Exit, Reg};
 use crate::structure::{Atom, Bool, Map, Structured};
 
 /// How often a program is opened further before it is left as it was.
 const ROUNDS: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the branches the last [`open_with`] kept as group skips (0:
+    /// walked, or left as it was).
+    pub(super) static GROUPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// A program in another form, with everything the emitter needs of it.
 pub(super) struct Form {
@@ -124,7 +165,10 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         return None;
     }
     let start = (input.p, input.st, input.io, input.res);
-    open(native, start, options.halves_whole_wave, |(p, st, io, res), local| {
+    // (Also by its bit of the clean-up mask, `clean::GROUP_SKIP`: the host
+    // passes that mask already, and keys its cache on it.)
+    let group_skip = options.halves_group_skip || shader::clean_asked(options.shader_clean) & clean::GROUP_SKIP != 0;
+    open_with(native, start, options.halves_whole_wave, group_skip, |(p, st, io, res), local, plan| {
         let form = EmitInput {
             c: input.c,
             native,
@@ -148,7 +192,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
             halves_shared_lds: race,
             ..options
         };
-        emit_form(&form, options, None)
+        emit_form_with(&form, options, None, plan)
     })
 }
 
@@ -165,13 +209,33 @@ pub(super) type Stages<'a> = (
 ///
 /// With `whole_wave` (`Options::halves_whole_wave`) it also opens a region
 /// whose whole-wave code runs in lanes outside the tested EXEC ([`idle`]).
+#[cfg(test)]
 pub(super) fn open<T>(
     native: &NativeProgram,
     start: Stages<'_>,
     whole_wave: bool,
     mut lower: impl FnMut(Stages<'_>, bool) -> Result<T, ShaderError>,
 ) -> Option<T> {
+    open_with(native, start, whole_wave, false, |stages, local, _| lower(stages, local))
+}
+
+/// `open`, where `lower` also takes a group-lockstep plan for the form it
+/// translates; with `group_skip` (`Options::halves_group_skip`) each round
+/// first tries the skips kept as group branches ([`group_skipped`]), and
+/// takes the walked form only where that is refused.
+pub(super) fn open_with<T>(
+    native: &NativeProgram,
+    start: Stages<'_>,
+    whole_wave: bool,
+    group_skip: bool,
+    mut lower: impl FnMut(Stages<'_>, bool, Option<&lockstep::Plan>) -> Result<T, ShaderError>,
+) -> Option<T> {
+    #[cfg(test)]
+    GROUPED.set(0);
     let mut form: Option<Form> = None;
+    // With `group_skip`: what every round asked for, by the blocks of
+    // `start` (a walked program keeps its blocks where they were).
+    let mut asked = vec![false; start.0.blocks.len()];
     for _ in 0..ROUNDS {
         let next = {
             let cur = match &form {
@@ -179,16 +243,24 @@ pub(super) fn open<T>(
                 None => start,
             };
             // Where this form asks for a hand-over and not every lane runs.
-            let (made, wanted) = lower::exchanges_wanted(|| lower(cur, true));
+            let (made, wanted) = lower::exchanges_wanted(|| lower(cur, true, None));
             made.ok()?;
             // Nothing to open, or the program is exact as it stands (what
             // was asked for there is a value nothing ends up needing).
-            if wanted.is_empty() || form.is_none() && lower(cur, false).is_ok() {
+            if wanted.is_empty() || form.is_none() && lower(cur, false, None).is_ok() {
                 return None;
             }
             let mut around = vec![false; cur.0.blocks.len()];
             for b in wanted {
                 around[b] = true;
+            }
+            if group_skip && around.len() == asked.len() {
+                for (a, w) in asked.iter_mut().zip(&around) {
+                    *a |= *w;
+                }
+                if let Some(made) = group_skipped(native, start.0, &asked, whole_wave, &mut lower) {
+                    return Some(made);
+                }
             }
             let (p, skips) = ir::walk::walked(cur.0, &around)?;
             let st = structure::structure(&p).ok()?;
@@ -199,12 +271,92 @@ pub(super) fn open<T>(
             let io = io::raise(&p, native).ok()?;
             Form { p, st, io, res }
         };
-        if let Ok(made) = lower((&next.p, &next.st, &next.io, &next.res), false) {
+        if let Ok(made) = lower((&next.p, &next.st, &next.io, &next.res), false, None) {
             return Some(made);
         }
         form = Some(next);
     }
     None
+}
+
+/// Mac (`Options::halves_group_skip`; the module notes, "Group skips"):
+/// `p` with the skips round the blocks `asked` kept, each lowered as a
+/// branch the whole thread group takes together (`lockstep::GroupCond::
+/// AnyTrueUnmasked` of the EXEC it tests), translated without half-local
+/// reads; `None` where a check fails or the lowering refuses, and the
+/// caller then walks.
+fn group_skipped<T>(
+    native: &NativeProgram,
+    p: &ir::Program,
+    asked: &[bool],
+    whole_wave: bool,
+    lower: &mut impl FnMut(Stages<'_>, bool, Option<&lockstep::Plan>) -> Result<T, ShaderError>,
+) -> Option<T> {
+    // The walked program: the graph every thread follows when each kept
+    // branch goes into its region.
+    let (walked, _) = ir::walk::walked(p, asked)?;
+    let (q, skips) = ir::walk::walked_with(p, asked, true)?;
+    let n = q.blocks.len();
+    if walked.blocks.len() != n || skips.is_empty() {
+        return None;
+    }
+    // Blocks every thread runs exactly once in the walked program. In `q`
+    // each kept branch sends the whole group one way, so such a block is
+    // run by every thread of the group once, or by none: run together.
+    // A kept branch must be in a block run together, so that every thread
+    // meets at the barriers of its group decision: one of these, or one
+    // the lowering finds so with the kept branches decided for the group
+    // (`lower::together`, `lower::lds_rounds::met_with`); it refuses the
+    // form otherwise.
+    let together = lower::lds_order::once(&walked);
+    if together.len() != n {
+        return None;
+    }
+    let mut kept = vec![false; n];
+    for s in &skips {
+        kept[s.at] = true;
+    }
+    let st = structure::structure_lockstep(&q, &kept).ok()?;
+    // What a lane outside the EXEC a kept branch tests does in its region
+    // when the group goes in: nothing, as in the walked form.
+    if !idle(&q, &st, &skips, whole_wave) {
+        return None;
+    }
+    let mut plan = lockstep::Plan {
+        blocks: together,
+        looped: vec![false; n],
+        decided: kept,
+        ..Default::default()
+    };
+    for s in &skips {
+        let Exit::Branch { taken, not_taken } = q.blocks[s.at].exit else {
+            return None;
+        };
+        let (stay, exit) = match (s.inside[taken], s.inside[not_taken]) {
+            (true, false) => (taken, not_taken),
+            (false, true) => (not_taken, taken),
+            _ => return None,
+        };
+        if !matches!(st.exits[s.at], structure::LaneExit::Branch { .. }) {
+            return None;
+        }
+        let tested = st.masks.get(&s.exec).or_else(|| st.other.get(&s.exec)).copied()?;
+        plan.branches.insert(
+            s.at,
+            lockstep::GroupBranch {
+                exec: tested,
+                cond: lockstep::GroupCond::AnyTrueUnmasked(tested),
+                stay,
+                exit,
+            },
+        );
+    }
+    let res = resource::track(&q, &native.layout, native.stage, Some(&st)).ok()?;
+    let io = io::raise(&q, native).ok()?;
+    let made = lower((&q, &st, &io, &res), false, Some(&plan)).ok()?;
+    #[cfg(test)]
+    GROUPED.set(skips.len());
+    Some(made)
 }
 
 /// Whether, in the program `p` that [`ir::walk::walked`] made, a lane
@@ -320,19 +472,19 @@ fn inside(
 
 /// A set of VGPRs, by number.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct Vgprs([u64; 4]);
+struct Vgprs([u64; 8]);
 
 impl Vgprs {
-    fn insert(&mut self, v: u8) {
+    fn insert(&mut self, v: u16) {
         self.0[usize::from(v / 64)] |= 1 << (v % 64);
     }
 
-    fn contains(&self, v: u8) -> bool {
+    fn contains(&self, v: u16) -> bool {
         self.0[usize::from(v / 64)] >> (v % 64) & 1 == 1
     }
 
     fn is_empty(&self) -> bool {
-        self.0 == [0; 4]
+        self.0 == [0; 8]
     }
 }
 
@@ -353,7 +505,7 @@ fn unread_after(p: &ir::Program, st: &Structured, join: usize, written: &Vgprs) 
     for (b, block) in p.blocks.iter().enumerate() {
         // VGPRs last written in this block under a guard, with the guard: a
         // read under the same guard reads what those lanes wrote.
-        let mut by: Map<u8, Bool> = Map::default();
+        let mut by: Map<u16, Bool> = Map::default();
         for (i, inst) in block.insts.iter().enumerate() {
             if matches!(
                 inst.fields,

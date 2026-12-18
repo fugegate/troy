@@ -144,7 +144,7 @@ impl Hasher for Fx {
 }
 
 const TERMINAL: u32 = u32::MAX;
-const MAX_NODES: usize = 1 << 21;
+const MAX_NODES: usize = 1 << 23;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Cap the `ite` memo table so complex shaders cannot trigger multi-tens-of-MB

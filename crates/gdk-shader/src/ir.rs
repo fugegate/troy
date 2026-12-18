@@ -28,7 +28,7 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 pub enum Reg {
     S(u8),
     Scc,
-    V(u8),
+    V(u16),
 }
 
 pub const VCC: u8 = 106;
@@ -335,11 +335,13 @@ pub fn build_bounded(
 }
 
 pub(crate) mod walk;
+#[path = "emit/sites_rt/rt_ir.rs"]
+pub(crate) mod rt_ir;
 
 /// Placeholder before renaming.
 const NONE: Value = Value(u32::MAX);
 /// SGPR codes 0-127, SCC, VGPRs 0-255.
-const REGS: usize = 128 + 1 + 256;
+const REGS: usize = 128 + 1 + 512;
 type RegSet = [u64; REGS.div_ceil(64)];
 
 fn index(reg: Reg) -> usize {
@@ -354,7 +356,7 @@ fn reg_at(i: usize) -> Reg {
     match i {
         0..128 => Reg::S(i as u8),
         128 => Reg::Scc,
-        _ => Reg::V((i - 129) as u8),
+        _ => Reg::V((i - 129) as u16),
     }
 }
 
@@ -786,6 +788,18 @@ const DROPPED: &[&str] = &[
 /// SSA pass fills in.
 type Effects = (Vec<(Reg, Value)>, Vec<(Reg, Value)>);
 
+/// Mac (`gfx10::dual`): whether `inst` of a wave64 program reads SCC, and
+/// whether it writes it (`None`: the IR does not know it).
+pub(crate) fn scc_effects(inst: &Instruction, vgprs: u16) -> Option<(bool, bool)> {
+    let name = inst.name()?;
+    let fields = inst.fields(true);
+    match effects(inst, &fields, name, 2, vgprs, None) {
+        Ok(Some((r, w))) => Some((r.iter().any(|x| x.0 == Reg::Scc), w.iter().any(|x| x.0 == Reg::Scc))),
+        Ok(None) => Some((false, false)),
+        Err(_) => None,
+    }
+}
+
 /// Registers an instruction reads and writes, one per dword, or `None` if
 /// the IR drops it.
 fn effects(
@@ -926,7 +940,7 @@ fn effects_with(
             let indexed = |op: &Operand, out: &mut Vec<(Reg, Value)>| match *op {
                 Operand::Vector { reg, .. } if u16::from(reg) < vgprs => {
                     let end = m0_max.map_or(vgprs, |m| vgprs.min(u16::from(reg) + u16::from(m) + 1));
-                    out.extend((u16::from(reg)..end).map(|r| (Reg::V(r as u8), NONE)));
+                    out.extend((reg..end).map(|r| (Reg::V(r), NONE)));
                     Ok(())
                 }
                 _ => Err(ShaderError::Isa {
@@ -1165,10 +1179,10 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<(Reg, Value)>) -> Result<(), 
             out.extend((code..end as u8).map(|c| (Reg::S(c), NONE)));
         }
         Operand::Vector { reg, dwords } => {
-            if u16::from(reg) + u16::from(dwords) > 256 {
+            if reg + u16::from(dwords) > 512 {
                 return Err(());
             }
-            out.extend((0..dwords).map(|i| (Reg::V(reg + i), NONE)));
+            out.extend((0..dwords).map(|i| (Reg::V(reg + u16::from(i)), NONE)));
         }
         Operand::Const(251) => out.extend((0..lanes).map(|i| (Reg::S(VCC + i), NONE))),
         Operand::Const(252) => out.extend((0..lanes).map(|i| (Reg::S(EXEC + i), NONE))),
@@ -1358,7 +1372,7 @@ mod tests {
         let [movreld, movrels, _] = &p.blocks[0].insts[..] else {
             panic!()
         };
-        let vgprs = |regs: &[(Reg, Value)]| -> Vec<u8> {
+        let vgprs = |regs: &[(Reg, Value)]| -> Vec<u16> {
             regs.iter()
                 .filter_map(|r| match r.0 {
                     Reg::V(v) => Some(v),

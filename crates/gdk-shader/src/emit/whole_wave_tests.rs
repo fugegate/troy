@@ -400,7 +400,7 @@ fn without_the_lds_part_the_lds_stays_as_it_was() {
 }
 
 #[cfg(windows)]
-mod gpu {
+pub(super) mod gpu {
     use super::super::host::{Dispatch, Host, Root, Stride, View};
     use super::*;
     use crate::native::HwStage;
@@ -419,7 +419,7 @@ mod gpu {
 
     /// Runs the translation `l` (one group of `threads`) on every hardware
     /// adapter, 16 times; as [`differences`].
-    fn run(what: &str, l: lower::Lowered, threads: u32, want: &[u32]) -> Vec<String> {
+    pub(in super::super) fn run(what: &str, l: lower::Lowered, threads: u32, want: &[u32]) -> Vec<String> {
         let shader = super::super::HostShader {
             stage: HwStage::Cs,
             dxil: l.dxil,

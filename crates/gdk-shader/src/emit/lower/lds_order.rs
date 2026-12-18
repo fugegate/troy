@@ -430,7 +430,7 @@ impl Order<'_> {
             for k in 0..w.max(1) {
                 let stored = match (kind, w, data.get(e)) {
                     (Kind::Write, 1.., Some(Operand::Vector { reg, .. })) => inst
-                        .read(Reg::V(*reg + k as u8))
+                        .read(Reg::V(*reg + k as u16))
                         .and_then(|v| self.constant(v, at)),
                     _ => None,
                 };
@@ -857,13 +857,11 @@ fn implicit(inst: &Inst) -> (Vec<Reg>, Vec<Reg>) {
         }
         _ => return (Vec::new(), Vec::new()),
     };
-    let within = |first: u8, dwords: u8, x: u8| {
-        x >= first && u16::from(x) < u16::from(first) + u16::from(dwords)
-    };
+    let within = |first: u16, dwords: u8, x: u16| x >= first && x < first + u16::from(dwords);
     let names = |reg: Reg| {
         named.iter().any(|op| match (**op, reg) {
             (Operand::Vector { reg: r, dwords }, Reg::V(x)) => within(r, dwords, x),
-            (Operand::Scalar { code, dwords }, Reg::S(x)) => within(code, dwords, x),
+            (Operand::Scalar { code, dwords }, Reg::S(x)) => within(u16::from(code), dwords, u16::from(x)),
             (Operand::Const(252), Reg::S(x)) => x == EXEC || x == EXEC + 1,
             _ => false,
         })

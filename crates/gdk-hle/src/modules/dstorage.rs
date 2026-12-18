@@ -243,9 +243,47 @@ extern "system" fn create_queue(
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     tracing::info!(size, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = u64::from(size);
+        scheduler.lock().staging = staging_limit(u64::from(size), staging_floor());
     }
     S_OK
+}
+
+/// mac: `MACBOX_DSTORAGE_STAGING_MB=<n>` (1 to 4096; unset: off): the
+/// compressed source bytes workers may hold in flight are at least `n` MiB,
+/// whatever staging buffer the title asks for. The console's buffer is a
+/// piece of its hardware path; here a request's staging is a buffer of ours
+/// from the host's memory, and the limit only decides how many compressed
+/// requests run at once: with the console's 32 MiB, a few multi-megabyte
+/// requests leave the other workers idle (`staging_waits` in the summary
+/// line). Requests still start in queue order and status entries still land
+/// in order; more of them decode at once, so more host memory and cores are
+/// in use while a burst lasts.
+fn staging_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let floor = staging_floor_rule(std::env::var("MACBOX_DSTORAGE_STAGING_MB").ok().as_deref());
+        if floor != 0 {
+            tracing::info!(
+                mib = floor >> 20,
+                "MACBOX_DSTORAGE_STAGING_MB: compressed DirectStorage requests in flight are bounded by this, not by the title's staging buffer size"
+            );
+        }
+        floor
+    })
+}
+
+/// [`staging_floor`]'s rule: 1 to 4096 MiB in bytes, else 0 (off).
+fn staging_floor_rule(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| (1..=4096).contains(n))
+        .map_or(0, |n| n << 20)
+}
+
+/// The staging limit the scheduler holds to: what the title asked for, or
+/// `floor` ([`staging_floor`]) where that is more.
+fn staging_limit(asked: u64, floor: u64) -> u64 {
+    asked.max(floor)
 }
 
 static FACTORY_VTABLE: Methods<16> = Methods([
@@ -375,6 +413,10 @@ struct Lanes {
     /// Requests into physical pages.
     pages: u64,
     since: Option<std::time::Instant>,
+    /// When a read last started or finished, and when the watchdog last
+    /// said that none did ([`Lanes::stalled`]).
+    progress: std::time::Instant,
+    stall_logged: Option<std::time::Instant>,
     /// mac: commands keep the sequence numbers of their enqueue order while
     /// held ([`order_on`], `MACBOX_DSTORAGE_ORDER=1`; macOS Metal port
     /// f28024f6).
@@ -438,6 +480,58 @@ struct Lane {
     /// Whether the queue submits itself half full (unless the title
     /// disabled that, [`options_on`]).
     auto_submit: bool,
+    /// When each unsubmitted command was enqueued, and by sequence number
+    /// when each numbered one was (for the summary's waits; a command
+    /// numbered only at a late Submit counts from then).
+    unsubmitted_at: Vec<std::time::Instant>,
+    since: BTreeMap<u64, std::time::Instant>,
+    /// Since the last summary.
+    waits: Waits,
+}
+
+/// What a lane's commands waited, since the last summary line.
+#[derive(Default, Clone, Copy)]
+struct Waits {
+    /// Reads started: their longest and summed time from enqueue to start
+    /// (waiting for the title's Submit, for a worker, for staging).
+    started: u64,
+    start_max: std::time::Duration,
+    start_sum: std::time::Duration,
+    /// Status entries written: their longest and summed time from enqueue
+    /// to written (what a polling title sees), and the longest time one
+    /// stood between its last earlier read starting to run and being
+    /// written (one slow read holding it back).
+    statuses: u64,
+    status_max: std::time::Duration,
+    status_sum: std::time::Duration,
+    /// Longest time commands stood enqueued before a Submit moved them.
+    submit_lag_max: std::time::Duration,
+}
+
+impl Waits {
+    fn add(&mut self, other: Waits) {
+        self.started += other.started;
+        self.start_max = self.start_max.max(other.start_max);
+        self.start_sum += other.start_sum;
+        self.statuses += other.statuses;
+        self.status_max = self.status_max.max(other.status_max);
+        self.status_sum += other.status_sum;
+        self.submit_lag_max = self.submit_lag_max.max(other.submit_lag_max);
+    }
+}
+
+/// Time workers spent inflating and unpacking (ns) and the bytes they
+/// produced, and the title's threads' waits on full queues (count, ns):
+/// since the last summary.
+static INFLATE: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+static UNPACK: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+static FULL_WAITS: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+/// The longest single request since the last summary (ns), and its size.
+static SLOWEST: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+
+/// `megabytes a second` of `bytes` made in `ns` of worker time (0: none).
+fn rate(bytes: u64, ns: u64) -> f64 {
+    if ns == 0 { 0.0 } else { bytes as f64 / 1e6 / (ns as f64 / 1e9) }
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -469,7 +563,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: STAGING,
+                    staging: staging_limit(STAGING, staging_floor()),
                     idle: 0,
                     finish_waiters: 0,
                     clock: [0; 3],
@@ -480,6 +574,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     bcpack: Default::default(),
                     pages: 0,
                     since: None,
+                    progress: std::time::Instant::now(),
+                    stall_logged: None,
                     ordered: order_on(),
                     overtaken: [0; 3],
                 }),
@@ -505,6 +601,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::info!(workers = started, "dstorage: workers");
+        // Not counted as a worker; without it only the stall line is lost.
+        let _ = std::thread::Builder::new()
+            .name("dstorage watch".into())
+            .spawn(|| watch(scheduler));
     });
     Some(scheduler)
 }
@@ -521,15 +621,64 @@ impl Scheduler {
         }
     }
 
-    /// Waits for a read to finish (or a queue to close).
+    /// Waits for a read to finish (or a queue to close), or [`RECHECK`]:
+    /// every caller looks again at what it waits for.
     fn wait_finished<'a>(&self, mut lanes: MutexGuard<'a, Lanes>) -> MutexGuard<'a, Lanes> {
         lanes.finish_waiters += 1;
-        let mut lanes = self
+        let (mut lanes, _) = self
             .finished
-            .wait(lanes)
+            .wait_timeout(lanes, RECHECK)
             .unwrap_or_else(|e| e.into_inner());
         lanes.finish_waiters -= 1;
         lanes
+    }
+}
+
+/// The longest a worker without work, or a thread waiting for a read to
+/// finish, sleeps before it looks again by itself: a wake that never
+/// arrives then costs this long, not the rest of the run. (Under Wine a
+/// thread has been seen to stay in `WaitOnAddress` after the value it waits
+/// on changed, until something else interrupted it.)
+const RECHECK: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// How long no read may start or finish, with reads waiting or running,
+/// before the watchdog says so, and how often it repeats that.
+const STALL: std::time::Duration = std::time::Duration::from_secs(2);
+const STALL_REPEAT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What the watchdog reports: reads waiting to start and running, commands
+/// not yet submitted, workers idle, and how long the oldest command has
+/// stood and no read has started or finished.
+#[derive(Debug, PartialEq, Eq)]
+struct Stall {
+    waiting: usize,
+    running: usize,
+    unsubmitted: usize,
+    idle: usize,
+    oldest: std::time::Duration,
+    quiet: std::time::Duration,
+}
+
+/// The watchdog: once a second, says when reads wait or run and none has
+/// started or finished for [`STALL`]. On time, not on a completion as the
+/// summary is: a scheduler that stopped completing reads still reports.
+fn watch(scheduler: &'static Scheduler) {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let now = std::time::Instant::now();
+        let stall = scheduler.lock().stalled(now);
+        if let Some(s) = stall {
+            tracing::warn!(
+                "dstorage: stalled: no read started or finished for {:.1} s: waiting={} running={} idle={} \
+                 unsubmitted={} oldest_ms={:.0}",
+                s.quiet.as_secs_f64(),
+                s.waiting,
+                s.running,
+                s.idle,
+                s.unsubmitted,
+                s.oldest.as_secs_f64() * 1e3,
+            );
+        }
     }
 }
 
@@ -538,11 +687,14 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
+            // Timed: the worker looks for a read again by itself, so a
+            // wake that does not arrive delays a read by `RECHECK` at most.
             lanes.idle += 1;
             lanes = scheduler
                 .work
-                .wait(lanes)
-                .unwrap_or_else(|e| e.into_inner());
+                .wait_timeout(lanes, RECHECK)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
             lanes.idle -= 1;
             continue;
         };
@@ -567,6 +719,37 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
+    /// What the watchdog should say at `now`, if anything: reads wait or
+    /// run, none has started or finished for [`STALL`], and it has not said
+    /// so within [`STALL_REPEAT`]. Commands the title has not submitted are
+    /// its own to move: they are counted, but alone are no stall.
+    fn stalled(&mut self, now: std::time::Instant) -> Option<Stall> {
+        let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
+        let running: usize = self.lanes.values().map(|l| l.running.len()).sum();
+        let quiet = now.saturating_duration_since(self.progress);
+        if waiting + running == 0 || quiet < STALL {
+            self.stall_logged = None;
+            return None;
+        }
+        if self.stall_logged.is_some_and(|at| now.saturating_duration_since(at) < STALL_REPEAT) {
+            return None;
+        }
+        self.stall_logged = Some(now);
+        let first = self
+            .lanes
+            .values()
+            .filter_map(|l| l.since.values().chain(&l.unsubmitted_at).min())
+            .min();
+        Some(Stall {
+            waiting,
+            running,
+            unsubmitted: self.lanes.values().map(|l| l.unsubmitted.len() + l.held.len()).sum(),
+            idle: self.idle,
+            oldest: first.map_or(std::time::Duration::ZERO, |&at| now.saturating_duration_since(at)),
+            quiet,
+        })
+    }
+
     /// Counts a finished request; every 5 s a debug line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         if super::read_stats::on() {
@@ -576,6 +759,10 @@ impl Lanes {
         *requests += 1;
         *bytes += u64::from(job.request.destination_size);
         *busy += started.elapsed();
+        let ran = started.elapsed().as_nanos() as u64;
+        if SLOWEST.0.fetch_max(ran, Ordering::Relaxed) < ran {
+            SLOWEST.1.store(u64::from(job.request.destination_size), Ordering::Relaxed);
+        }
         if job.request.options & BCPACK != 0 {
             self.bcpack.0 += u64::from(job.request.destination_size);
             self.bcpack.1 += started.elapsed();
@@ -588,19 +775,69 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
-                requests = *requests,
-                mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
-                busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
-                reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
-                staging_waits = std::mem::take(&mut self.refused),
-                bcpack_mb = self.bcpack.0 / 1_000_000,
-                bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
-                page_destinations = std::mem::take(&mut self.pages),
-                waiting,
-                "dstorage: last {:.1} s",
-                elapsed.as_secs_f64()
+            let secs = elapsed.as_secs_f64();
+            let mut waits = Waits::default();
+            let mut unsubmitted = 0;
+            // The command that has stood longest without its read started
+            // or its status entry written: seconds here mean one is stuck,
+            // not that the title asks slowly.
+            let mut oldest = std::time::Duration::ZERO;
+            for lane in self.lanes.values_mut() {
+                waits.add(std::mem::take(&mut lane.waits));
+                unsubmitted += lane.unsubmitted.len() + lane.held.len();
+                oldest = oldest.max(lane.oldest());
+            }
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+            let mean = |sum: std::time::Duration, n: u64| ms(sum) / n.max(1) as f64;
+            let inflate = (INFLATE.0.swap(0, Ordering::Relaxed), INFLATE.1.swap(0, Ordering::Relaxed));
+            let unpack = (UNPACK.0.swap(0, Ordering::Relaxed), UNPACK.1.swap(0, Ordering::Relaxed));
+            let full = (FULL_WAITS.0.swap(0, Ordering::Relaxed), FULL_WAITS.1.swap(0, Ordering::Relaxed));
+            let slowest = (SLOWEST.0.swap(0, Ordering::Relaxed), SLOWEST.1.swap(0, Ordering::Relaxed));
+            // mac: requests unpacked in native helpers, of all asked there (since the start).
+            let native = gdk_gpu::bcpack_native_counts();
+            let line = format!(
+                "dstorage: last {secs:.1} s: requests={} mb_per_s={:.1} busy_workers={:.2} reading_workers={:.2} \
+                 staging_waits={} staged_mb={} staging_mb={} bcpack_mb={} bcpack_workers={:.2} page_destinations={} waiting={waiting} \
+                 unsubmitted={unsubmitted} oldest_ms={:.0} start_wait_ms(mean={:.1} max={:.0}) status_ms(n={} mean={:.1} max={:.0}) \
+                 submit_lag_max_ms={:.0} slowest_request_ms={:.0}({}KB) inflate(mb_per_s={:.0} workers={:.2}) \
+                 unpack(mb_per_s={:.0} workers={:.2}) full_queue_waits={}({:.0}ms) bcpack_native={}/{}",
+                *requests,
+                *bytes as f64 / secs / 1e6,
+                busy.as_secs_f64() / secs,
+                reading / secs,
+                std::mem::take(&mut self.refused),
+                self.staged >> 20,
+                self.staging >> 20,
+                self.bcpack.0 / 1_000_000,
+                self.bcpack.1.as_secs_f64() / secs,
+                std::mem::take(&mut self.pages),
+                ms(oldest),
+                mean(waits.start_sum, waits.started),
+                ms(waits.start_max),
+                waits.statuses,
+                mean(waits.status_sum, waits.statuses),
+                ms(waits.status_max),
+                ms(waits.submit_lag_max),
+                slowest.0 as f64 / 1e6,
+                slowest.1 >> 10,
+                rate(inflate.1, inflate.0),
+                inflate.0 as f64 / 1e9 / secs,
+                rate(unpack.1, unpack.0),
+                unpack.0 as f64 / 1e9 / secs,
+                full.0,
+                full.1 as f64 / 1e6,
+                native.0,
+                native.0 + native.1,
             );
+            // With the read statistics asked for (`MACBOX_READ_STATS=1`) the
+            // summary is part of them: what bounds the reads (workers busy
+            // decoding, workers in file reads, waits for staging, the
+            // title's own pace when `waiting` stays 0).
+            if super::read_stats::on() {
+                tracing::info!("{line}");
+            } else {
+                tracing::debug!("{line}");
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -654,7 +891,14 @@ impl Lanes {
         let request = lane.reads.remove(&seq)?;
         let class = lane.class;
         lane.running.insert(seq);
+        if let Some(at) = lane.since.remove(&seq) {
+            let waited = at.elapsed();
+            lane.waits.started += 1;
+            lane.waits.start_max = lane.waits.start_max.max(waited);
+            lane.waits.start_sum += waited;
+        }
         self.staged += staging;
+        self.progress = std::time::Instant::now();
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -670,6 +914,7 @@ impl Lanes {
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        self.progress = std::time::Instant::now();
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -689,7 +934,7 @@ impl Lanes {
     /// itself, which leaves reads into physical pages for the title's
     /// Submit: their page lists point into the title's page table, which
     /// a console title fills for the batch in its own submit path, right
-    /// before Submit (`sub_1400e88f0`), so until then they name no page or a
+    /// before Submit, so until then they name no page or a
     /// page that now holds something else. A status entry behind a held
     /// read waits with it. Returns the reads moved.
     fn submit_as(&mut self, id: u64, explicit: bool) -> usize {
@@ -728,11 +973,18 @@ impl Lanes {
             }
             commands = std::mem::take(&mut lane.held);
         }
+        let now = std::time::Instant::now();
+        let mut enqueued = std::mem::take(&mut lane.unsubmitted_at).into_iter();
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = ordered.then(|| {
                 self.next_seq += 1;
                 self.next_seq - 1
             });
+            let at = enqueued.next().unwrap_or(now);
+            lane.waits.submit_lag_max = lane.waits.submit_lag_max.max(now.duration_since(at));
+            if let Some(seq) = seq {
+                lane.since.insert(seq, at);
+            }
             commands.push((seq, command));
         }
         for (seq, command) in commands {
@@ -753,6 +1005,7 @@ impl Lanes {
                 self.next_seq += 1;
                 self.next_seq - 1
             });
+            lane.since.entry(seq).or_insert(now);
             match command {
                 Command::Read(request) => {
                     if lane.held.iter().any(|(_, c)| matches!(c, Command::Read(_))) {
@@ -785,6 +1038,9 @@ impl Lane {
             failures: BTreeMap::new(),
             closed: false,
             auto_submit: true,
+            unsubmitted_at: Vec::new(),
+            since: BTreeMap::new(),
+            waits: Waits::default(),
         }
     }
 
@@ -795,6 +1051,13 @@ impl Lane {
             + self.reads.len()
             + self.statuses.len()
             + self.running.len()
+    }
+
+    /// How long the oldest command has stood enqueued without its read
+    /// started or its status entry written (zero: none stands).
+    fn oldest(&self) -> std::time::Duration {
+        let first = self.since.values().chain(&self.unsubmitted_at).min();
+        first.map_or(std::time::Duration::ZERO, |at| at.elapsed())
     }
 
     /// Writes the status entries whose earlier reads have all finished.
@@ -819,6 +1082,12 @@ impl Lane {
             let Some((_, status)) = self.statuses.pop_first() else {
                 return;
             };
+            if let Some(at) = self.since.remove(&seq) {
+                let waited = at.elapsed();
+                self.waits.statuses += 1;
+                self.waits.status_max = self.waits.status_max.max(waited);
+                self.waits.status_sum += waited;
+            }
             let later = self.failures.split_off(&seq);
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
@@ -856,6 +1125,8 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    lane.unsubmitted_at.clear();
+    lane.since.clear();
     lane.unsubmitted.clear();
     lane.held.clear();
     lane.reads.clear();
@@ -957,6 +1228,7 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     let mut lanes = scheduler.lock();
+    let mut waited = false;
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
             return; // closed: dropped (a status releases its array)
@@ -984,12 +1256,17 @@ fn queue(this: QueueRef, command: Command) {
             let reads = lanes.submit(id);
             scheduler.wake(&lanes, reads);
         }
+        let waiting = std::time::Instant::now();
         lanes = scheduler.wait_finished(lanes);
+        // One wait per call, however many times it looked again.
+        FULL_WAITS.0.fetch_add(u64::from(!std::mem::replace(&mut waited, true)), Ordering::Relaxed);
+        FULL_WAITS.1.fetch_add(waiting.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
     lane.unsubmitted.push(command);
+    lane.unsubmitted_at.push(std::time::Instant::now());
     if lane.auto_submit && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         let capacity = lane.capacity;
         let reads = lanes.submit_as(id, false);
@@ -1087,18 +1364,44 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     };
     // The console's order: zlib first, then BCPack.
     let mut packed = None;
+    let timed = |sums: &(AtomicU64, AtomicU64), started: std::time::Instant, bytes: usize| {
+        sums.0.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        sums.1.fetch_add(bytes as u64, Ordering::Relaxed);
+    };
     let source: &[u8] = if bc != 0 && options & ZLIB != 0 {
         let packed = packed.insert(Scratch::new(request.intermediate_size as usize));
+        let started = std::time::Instant::now();
         let n = inflate(source, packed).map_err(|hr| fail(hr, "zlib"))?;
+        timed(&INFLATE, started, n);
         &packed[..n]
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+    into_destination(request, size, |out| {
+        let started = std::time::Instant::now();
+        match tables {
+            Some(tables) => {
+                // mac: in a native helper (`MACBOX_BCPACK_HELPER=1`), else here.
+                let done = if gdk_gpu::bcpack_native(bc, source, out) {
+                    check_native(bc, source, out, tables);
+                    Ok(out.len())
+                } else {
+                    bcpack::decode(bc, source, out, tables)
+                        .map(|()| out.len())
+                        .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+                };
+                if done.is_ok() {
+                    dump_bcpack(bc, source, out);
+                }
+                timed(&UNPACK, started, out.len());
+                done
+            }
+            None => {
+                let done = inflate(source, out).map_err(|hr| fail(hr, "zlib"));
+                timed(&INFLATE, started, *done.as_ref().unwrap_or(&0));
+                done
+            }
+        }
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1109,15 +1412,67 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     Ok(())
 }
 
+/// mac (`MACBOX_BCPACK_HELPER_CHECK=1`, with `MACBOX_BCPACK_HELPER=1`; a
+/// diagnostic, it decodes everything twice): decodes what a native helper
+/// gave (`out`) here as well and says when the bytes differ, with a count of
+/// the requests checked now and then.
+fn check_native(bc: u8, source: &[u8], out: &[u8], tables: &Tables) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static CHECKED: AtomicU64 = AtomicU64::new(0);
+    static DIFFERED: AtomicU64 = AtomicU64::new(0);
+    if !*ON.get_or_init(|| std::env::var("MACBOX_BCPACK_HELPER_CHECK").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    let mut mine = Scratch::new(out.len());
+    let same = bcpack::decode(bc, source, &mut mine, tables).is_ok() && mine[..] == *out;
+    let checked = CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
+    let differed = DIFFERED.load(Ordering::Relaxed) + u64::from(!same);
+    if !same {
+        DIFFERED.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(bc, packed = source.len(), size = out.len(), checked, differed, "MACBOX_BCPACK_HELPER_CHECK: the helper's blocks differ from this process's");
+    } else if checked.is_power_of_two() {
+        tracing::info!(checked, differed, "MACBOX_BCPACK_HELPER_CHECK: helper and process give the same blocks");
+    }
+}
+
+/// `MACBOX_BCPACK_DUMP=<folder>`: keeps the first `MACBOX_BCPACK_DUMP_MB`
+/// (default 256) MiB of unpacked BCPack requests there as `<n>.bc<bc>` (the
+/// packed bytes) and `<n>.out` (the blocks), the reference chunks the
+/// decoders' tests compare with (`MACBOX_BCPACK_CASES`). Title data: keep the
+/// folder outside the repository.
+fn dump_bcpack(bc: u8, source: &[u8], out: &[u8]) {
+    static DUMP: OnceLock<Option<(std::path::PathBuf, u64)>> = OnceLock::new();
+    static USED: AtomicU64 = AtomicU64::new(0);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let Some((dir, limit)) = DUMP.get_or_init(|| {
+        let dir = std::path::PathBuf::from(std::env::var_os("MACBOX_BCPACK_DUMP").filter(|v| !v.is_empty())?);
+        let mb = std::env::var("MACBOX_BCPACK_DUMP_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256u64);
+        let made = std::fs::create_dir_all(&dir);
+        tracing::info!(dir = %dir.display(), mb, ok = made.is_ok(), "MACBOX_BCPACK_DUMP: keeping unpacked BCPack requests");
+        made.ok().map(|()| (dir, mb << 20))
+    }) else {
+        return;
+    };
+    let size = (source.len() + out.len()) as u64;
+    if USED.fetch_add(size, Ordering::Relaxed) + size > *limit {
+        return;
+    }
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let wrote = std::fs::write(dir.join(format!("{n:06}.out")), out)
+        .and_then(|()| std::fs::write(dir.join(format!("{n:06}.bc{bc}")), source));
+    if let Err(e) = wrote {
+        tracing::debug!("MACBOX_BCPACK_DUMP: {e}");
+    }
+}
+
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    miniz_oxide::inflate::decompress_slice_iter_to_slice(out, std::iter::once(source), true, false)
-        .map_err(|status| {
-            tracing::debug!(?status, "dstorage: zlib stream");
-            INVALID_DATA
-        })
+    super::inflate::zlib(source, out).map_err(|status| {
+        tracing::debug!(?status, "dstorage: zlib stream");
+        INVALID_DATA
+    })
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
@@ -1178,8 +1533,10 @@ struct Scratch {
     len: usize,
 }
 
-/// Bytes the pool of [`Scratch`] buffers keeps between requests.
-const SCRATCH_KEPT: usize = 128 << 20;
+/// Bytes the pool of [`Scratch`] buffers keeps between requests: a few
+/// requests' worth (the largest are a few MiB) for the workers in flight.
+/// More stays resident for nothing while the title is not streaming.
+const SCRATCH_KEPT: usize = 32 << 20;
 
 static SCRATCH: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -1663,9 +2020,105 @@ mod tests {
             bcpack: Default::default(),
             pages: 0,
             since: None,
+            progress: Instant::now(),
+            stall_logged: None,
             ordered: false,
             overtaken: [0; 3],
         }
+    }
+
+    /// A scheduler of its own, with `workers` workers and no watchdog.
+    fn private_scheduler(workers: usize) -> &'static Scheduler {
+        let scheduler: &'static Scheduler = Box::leak(Box::new(Scheduler {
+            lanes: Mutex::new(lanes(STAGING)),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+        }));
+        for _ in 0..workers {
+            std::thread::spawn(move || work(scheduler));
+        }
+        scheduler
+    }
+
+    #[test]
+    fn workers_drain_reads_nobody_woke_them_for() {
+        let scheduler = private_scheduler(2);
+        // Both workers asleep, with nothing to do.
+        let asleep = Instant::now();
+        while scheduler.lock().idle < 2 {
+            assert!(asleep.elapsed() < Duration::from_secs(5), "the workers never went idle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let source = pattern(64);
+        let mut out = vec![[0u8; 16]; 32];
+        {
+            let mut l = scheduler.lock();
+            l.lanes.insert(0, Lane::new(0, 4096));
+            for (i, out) in out.iter_mut().enumerate() {
+                let r = request(MEMORY_SOURCE, out.as_mut_ptr().cast(), 16, source[i..].as_ptr().cast(), 0, 16);
+                l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Read(r));
+                l.lanes.get_mut(&0).unwrap().unsubmitted_at.push(Instant::now());
+            }
+            // The Submit's wake is lost: no `Scheduler::wake`, no notify.
+            assert_eq!(l.submit(0), 32);
+        }
+        let submitted = Instant::now();
+        loop {
+            let l = scheduler.lock();
+            let lane = &l.lanes[&0];
+            if lane.reads.is_empty() && lane.running.is_empty() {
+                break;
+            }
+            drop(l);
+            assert!(submitted.elapsed() < Duration::from_secs(2), "reads nobody woke a worker for never ran");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for (i, out) in out.iter().enumerate() {
+            assert_eq!(out[..], source[i..i + 16]);
+        }
+        // And a thread waiting for a read to finish looks again by itself.
+        let waited = Instant::now();
+        drop(scheduler.wait_finished(scheduler.lock()));
+        assert!(waited.elapsed() < Duration::from_secs(2));
+        assert_eq!(scheduler.lock().finish_waiters, 0);
+    }
+
+    #[test]
+    fn the_watchdog_reports_on_time_not_on_completion() {
+        let mut l = lanes(STAGING);
+        let start = Instant::now();
+        l.progress = start;
+        l.lanes.insert(0, Lane::new(0, 4096));
+        // Nothing waits: never a stall, however long nothing happened.
+        assert_eq!(l.stalled(start + Duration::from_secs(60)), None);
+        // Unsubmitted commands are the title's to move: no stall either.
+        read(&mut l, 0, MEMORY_SOURCE, 16);
+        l.lanes.get_mut(&0).unwrap().unsubmitted_at.push(start);
+        assert_eq!(l.stalled(start + Duration::from_secs(60)), None);
+        // Submitted reads that no worker starts: quiet for under 2 s, then a
+        // stall with what stands where.
+        l.idle = 3;
+        assert_eq!(l.submit(0), 1);
+        read(&mut l, 0, MEMORY_SOURCE, 16);
+        l.lanes.get_mut(&0).unwrap().unsubmitted_at.push(start);
+        assert_eq!(l.stalled(start + Duration::from_millis(1900)), None);
+        let s = l.stalled(start + Duration::from_millis(2500)).expect("a stall after 2 s");
+        assert_eq!((s.waiting, s.running, s.unsubmitted, s.idle), (1, 0, 1, 3));
+        assert_eq!(s.quiet, Duration::from_millis(2500));
+        assert!(s.oldest >= Duration::from_millis(2400), "{:?}", s.oldest);
+        // Said once, then again only every 5 s while it lasts.
+        assert_eq!(l.stalled(start + Duration::from_secs(4)), None);
+        assert!(l.stalled(start + Duration::from_millis(7600)).is_some());
+        // A read starting is progress; a running read that never finishes
+        // is a stall again 2 s later.
+        let job = l.start().expect("the read starts");
+        let began = l.progress;
+        assert_eq!(l.stalled(began + Duration::from_secs(1)), None);
+        let s = l.stalled(began + Duration::from_secs(3)).expect("a stuck running read");
+        assert_eq!((s.waiting, s.running), (0, 1));
+        // Finished: nothing waits or runs.
+        l.finish(&job, Ok(()));
+        assert_eq!(l.stalled(l.progress + Duration::from_secs(60)), None);
     }
 
     fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {
@@ -1724,6 +2177,78 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    /// `MACBOX_DSTORAGE_STAGING_MB`: the limit is the larger of what the
+    /// title asked for and the floor, and more compressed requests then run
+    /// at once, still in queue order.
+    #[test]
+    fn a_staging_floor_lets_more_compressed_requests_run_at_once() {
+        assert_eq!(staging_floor_rule(None), 0);
+        assert_eq!(staging_floor_rule(Some("0")), 0);
+        assert_eq!(staging_floor_rule(Some("many")), 0);
+        assert_eq!(staging_floor_rule(Some("5000")), 0);
+        assert_eq!(staging_floor_rule(Some(" 256 ")), 256 << 20);
+        assert_eq!(staging_limit(STAGING, 0), STAGING, "off: the title's size");
+        assert_eq!(staging_limit(STAGING, 256 << 20), 256 << 20);
+        assert_eq!(staging_limit(512 << 20, 256 << 20), 512 << 20, "a larger request of the title's stands");
+
+        let run = |limit: u64| {
+            let mut l = lanes(limit);
+            l.lanes.insert(0, Lane::new(0, 64));
+            for _ in 0..4 {
+                read(&mut l, 0, ZLIB, 60);
+            }
+            l.submit(0);
+            let mut seqs = Vec::new();
+            while let Some(job) = l.start() {
+                seqs.push(job.seq);
+            }
+            seqs
+        };
+        // The title's size alone: one in flight (60 + 60 > 100).
+        assert_eq!(run(staging_limit(100, 0)), [0]);
+        // With the floor: all four, in queue order.
+        assert_eq!(run(staging_limit(100, 240)), [0, 1, 2, 3]);
+    }
+
+    /// The summary's waits: a read's from enqueue to start, a status
+    /// entry's from enqueue to written, and how long commands stood before
+    /// the Submit.
+    #[test]
+    fn waits_are_counted_from_enqueue_to_start_and_to_the_written_status() {
+        let mut l = lanes(STAGING);
+        l.ordered = true;
+        l.lanes.insert(0, Lane::new(0, 64));
+        let enqueued = std::time::Instant::now() - std::time::Duration::from_millis(40);
+        read(&mut l, 0, 0, 16);
+        read(&mut l, 0, 0, 16);
+        let lane = l.lanes.get_mut(&0).unwrap();
+        lane.unsubmitted_at = vec![enqueued; 2];
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        add_ref_instance(array);
+        lane.unsubmitted.push(Command::Status(Status { array, index: 0 }));
+        lane.unsubmitted_at.push(enqueued);
+        l.submit(0);
+        let w = l.lanes[&0].waits;
+        assert!(w.submit_lag_max >= std::time::Duration::from_millis(40));
+        assert!(l.lanes[&0].oldest() >= std::time::Duration::from_millis(40));
+        let (first, second) = (l.start().unwrap(), l.start().unwrap());
+        let w = l.lanes[&0].waits;
+        assert_eq!(w.started, 2);
+        assert!(w.start_max >= std::time::Duration::from_millis(40));
+        // The status is written with the last of the reads before it.
+        l.finish(&second, Ok(()));
+        assert_eq!(l.lanes[&0].waits.statuses, 0, "the first read still runs");
+        l.finish(&first, Ok(()));
+        let w = l.lanes[&0].waits;
+        assert_eq!(w.statuses, 1);
+        assert!(w.status_max >= std::time::Duration::from_millis(40));
+        assert!(l.lanes[&0].since.is_empty());
+        assert_eq!(l.lanes[&0].oldest(), std::time::Duration::ZERO);
+        release(array);
+        assert_eq!(rate(0, 0), 0.0);
+        assert_eq!(rate(250_000_000, 1_000_000_000), 250.0);
     }
 
     #[test]

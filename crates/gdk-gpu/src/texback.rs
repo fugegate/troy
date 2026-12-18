@@ -184,6 +184,13 @@ fn copied_back(kind: Kind) -> bool {
     kinds().contains(&kind)
 }
 
+/// mac: whether a 2D texture of this width, height and DXGI format is of a
+/// kind copied back (the switch on): its texels must stay in a host copy,
+/// from which they are tiled into title memory.
+pub(crate) fn kind_copied_back(width: u64, height: u32, format: u32) -> bool {
+    on() && copied_back((width, height, format))
+}
+
 /// A pending landing's claim on title memory: whose texture it is (the
 /// title resource object's address), the bytes it lands in, and whether
 /// they are still that texture's.
@@ -795,6 +802,12 @@ pub(crate) fn record_metal(
     }
     let m = crate::metal::metal()?;
     let t = target.texture;
+    // mac: one made over the title's memory holds Metal's bytes there
+    // (`MACBOX_TARGETS_IN_TITLE`; textures of the kinds copied back are
+    // not made so).
+    if t.placed {
+        return None;
+    }
     let mips = t.mips.max(1);
     let slices = if t.kind == crate::metal::texture::kind::THREE { 1 } else { t.depth_or_layers.max(1) };
     if (mips, slices) != (target.layout.desc.mips, target.layout.slices) {

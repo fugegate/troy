@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 18;
+pub(crate) const ABI: u64 = 26;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -43,8 +43,119 @@ pub(crate) enum Call {
     View = 14,
     BufferView = 15,
     NewBuffer = 16,
-    #[cfg(all(test, macbox_dxc_metal))]
     ArchiveStats = 17,
+    MemoryStats = 18,
+    Clock = 19,
+    SparseStats = 20,
+    ThreadQos = 21,
+    /// `rt_sizes` (`super::rt`, `MACBOX_METAL_RT_NATIVE`).
+    RtSizes = 22,
+    /// `rt_build`.
+    RtBuild = 23,
+    /// `mac_input` (mouse look's native capture, `super::mac_input`).
+    MacInput = 24,
+    /// `bcpack` (`super::bcpack`, `MACBOX_BCPACK_HELPER`).
+    Bcpack = 25,
+}
+
+/// BCPack decoding in the native helper (`Call::Bcpack`, `super::bcpack`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct BcpackArgs {
+    /// In: 0 open the calling thread's helper, 1 decode.
+    pub(crate) op: u64,
+    /// In (decode): the BC number.
+    pub(crate) bc: u64,
+    /// In (decode): the packed bytes, at offset 0 of the shared memory.
+    pub(crate) src_len: u64,
+    /// In (decode): where the blocks go in the shared memory.
+    pub(crate) dst_at: u64,
+    /// In (decode): how many bytes of blocks.
+    pub(crate) dst_len: u64,
+    /// Out (open): the shared memory's address, 0 without a helper.
+    pub(crate) base: u64,
+    /// Out (open): its size.
+    pub(crate) size: u64,
+    /// Out: 0 done, 1 the helper refused the stream, 2 no helper.
+    pub(crate) status: u64,
+}
+
+/// `mac_input`'s struct (gdk-hle's gameinput_mouse.rs, `MACBOX_MOUSE_LOOK`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct MacInputArgs {
+    /// In: 0 poll, 1 on with auto capture, 2 on, a click captures.
+    pub(crate) mode: u64,
+    /// Out: the cursor is held in the game window.
+    pub(crate) captured: u64,
+    /// Out: pointer motion since the last call (points).
+    pub(crate) dx: f64,
+    pub(crate) dy: f64,
+    /// Out: two-finger scrolling in the fingers' direction (points).
+    pub(crate) sx: f64,
+    pub(crate) sy: f64,
+    /// Out: the same for scrolling momentum.
+    pub(crate) mx: f64,
+    pub(crate) my: f64,
+    /// Out: bit 0 left, bit 1 right: held or pressed since the last call.
+    pub(crate) buttons: u64,
+    /// Out: no external mouse is connected.
+    pub(crate) trackpad: u64,
+    /// Out: the app is active and the game window key.
+    pub(crate) active: u64,
+}
+
+/// The calling thread's QoS class (`thread_qos`, `MACBOX_THREAD_QOS`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ThreadQosArgs {
+    /// In: the `qos_class_t` asked for.
+    pub(crate) cls: u64,
+    /// Out: 0, or the errno of the class (EPERM under Wine).
+    pub(crate) error: u64,
+    /// Out: 1 the class was set, 2 its Mach latency and throughput tiers
+    /// were set instead, 0 neither.
+    pub(crate) how: u64,
+    /// Out: the thread's class after the call.
+    pub(crate) after: u64,
+}
+
+/// The host clock (`Call::Clock`): nanoseconds of `mach_absolute_time`, the
+/// clock the library gives stream timestamps on.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ClockArgs {
+    pub(crate) host_ns: u64,
+}
+
+/// What the library's allocations come to, in bytes (`memory_stats`): the
+/// process's physical footprint, the device's allocated size, and each
+/// pool's count, allocated bytes and, for heaps, bytes in use.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryStatsArgs {
+    pub(crate) footprint: u64,
+    pub(crate) device: u64,
+    /// Title memory wrapped without a copy.
+    pub(crate) wrap_cnt: u64,
+    pub(crate) wrap_bytes: u64,
+    /// Private heaps of the textures uploaded from title memory.
+    pub(crate) th_cnt: u64,
+    pub(crate) th_bytes: u64,
+    pub(crate) th_used: u64,
+    /// Private heaps of render and depth targets.
+    pub(crate) rh_cnt: u64,
+    pub(crate) rh_bytes: u64,
+    pub(crate) rh_used: u64,
+    /// Shared heaps of small physical-page sections.
+    pub(crate) bh_cnt: u64,
+    pub(crate) bh_bytes: u64,
+    pub(crate) bh_used: u64,
+    /// Textures and shared buffers outside the heaps.
+    pub(crate) stex_cnt: u64,
+    pub(crate) stex_bytes: u64,
+    pub(crate) sbuf_cnt: u64,
+    pub(crate) sbuf_bytes: u64,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).
@@ -106,6 +217,10 @@ pub(crate) struct InitArgs {
     pub(crate) working_set: u64,
     pub(crate) unified: u64,
     pub(crate) max_samplers: u64,
+    /// The GPU's cores (IORegistry `gpu-core-count`; 0: not found) and its
+    /// Apple GPU family (7, 8, 9; 0: older or unknown).
+    pub(crate) gpu_cores: u64,
+    pub(crate) family: u64,
     /// The pipeline cache folder (`MACBOX_METAL_CACHE`, else
     /// `MACBOX_CACHE_DIR`; a POSIX or Wine `Z:` path), NUL-ended; empty: none.
     pub(crate) cache: [u8; 1024],
@@ -155,7 +270,8 @@ pub(crate) struct ReleaseArgs {
 
 #[repr(C)]
 pub(crate) struct PipelineArgs {
-    /// 0: compute.
+    /// 0: compute; 2: only convert to Metal IR (no pipeline); bit 32: keep
+    /// its bounds checks.
     pub(crate) kind: u64,
     pub(crate) dxil: u64,
     pub(crate) len: u64,
@@ -284,6 +400,18 @@ pub(crate) struct TextureArgs {
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) resource_id: u64,
+    /// mac: a buffer filling a placement heap to make the texture in, at
+    /// byte `place_offset` of it, if Metal's size fits `place_limit` bytes
+    /// there (0: none; `MACBOX_TARGETS_IN_TITLE`).
+    pub(crate) place: u64,
+    pub(crate) place_offset: u64,
+    pub(crate) place_limit: u64,
+    /// Bytes a row of a linear texture over a buffer outside such heaps
+    /// (0: none).
+    pub(crate) place_row: u64,
+    /// In, 1 asks for a sparse texture (`MACBOX_TEX_SPARSE`); out, 1
+    /// if the bridge made one (its subresources get memory when written).
+    pub(crate) sparse: u64,
 }
 
 /// `MTLSamplerMinMagFilter`, `MTLSamplerMipFilter`, `MTLSamplerAddressMode`,
@@ -309,9 +437,34 @@ pub(crate) struct SamplerArgs {
     pub(crate) resource_id: u64,
 }
 
+/// The sparse textures' counters (`sparse_stats`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct SparseStatsArgs {
+    /// Whether this Mac can make them (placement sparse textures, macOS 26).
+    pub(crate) available: u64,
+    pub(crate) textures: u64,
+    /// What they would take as ordinary textures.
+    pub(crate) dense_bytes: u64,
+    /// Tiles mapped to them, and the placement heaps holding the tiles.
+    pub(crate) mapped_bytes: u64,
+    pub(crate) heap_bytes: u64,
+    pub(crate) heaps: u64,
+    /// Subresources mapped and unmapped so far, and those filled with zeros
+    /// when mapped.
+    pub(crate) maps: u64,
+    pub(crate) unmaps: u64,
+    /// Asked for but made as ordinary textures.
+    pub(crate) fallbacks: u64,
+    pub(crate) zero_fills: u64,
+    /// Placement heaps given back.
+    pub(crate) released: u64,
+    /// Textures with nothing mapped that zeros are copied from.
+    pub(crate) twins: u64,
+}
+
 /// The pipeline archive's counters (`archive_stats`); `flush` first waits
 /// for queued registrations and writes the shard if it changed.
-#[cfg(all(test, macbox_dxc_metal))]
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct ArchiveStatsArgs {
@@ -326,6 +479,16 @@ pub(crate) struct ArchiveStatsArgs {
     pub(crate) add_failures: u64,
     pub(crate) save_failures: u64,
     pub(crate) rename_failures: u64,
+    /// Pipelines found breaking a shard (put on the skip list), shards
+    /// rebuilt without them, and registrations left out for the skip list.
+    pub(crate) offenders: u64,
+    pub(crate) rebuilds: u64,
+    pub(crate) skipped: u64,
+    /// The cap on live Metal compiles at once, and the live compiles
+    /// running and waiting for it now.
+    pub(crate) compiler_jobs: u64,
+    pub(crate) compiles_running: u64,
+    pub(crate) compiles_waiting: u64,
 }
 
 #[cfg(test)]

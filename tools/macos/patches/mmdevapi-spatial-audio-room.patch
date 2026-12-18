@@ -1,0 +1,146 @@
+mmdevapi: wait for room in spatial audio updates instead of failing.
+
+ISpatialAudioObjectRenderStream::BeginUpdatingAudioObjects asked the render
+client for a full period without checking the free space. Wine's event timer
+keeps its own clock, so when CoreAudio drains a little late the 3-period
+endpoint buffer is still full and GetBuffer fails with
+AUDCLNT_E_BUFFER_TOO_LARGE. Windows never fails an update for want of room,
+and applications treat the error as a lost device: they stop the stream and
+build a new one, and each rebuild leaves a running stream behind.
+
+Wait up to two periods for room. If the device is still behind, mix the update
+into scratch memory and drop it (a short glitch) instead of failing.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+
+--- a/dlls/mmdevapi/spatialaudio.c
++++ b/dlls/mmdevapi/spatialaudio.c
+@@ -107,11 +107,16 @@
+     IAudioClient *client;
+     IAudioRenderClient *render;
+ 
+-    UINT32 period_frames, update_frames;
++    UINT32 period_frames, update_frames, buffer_frames;
+     WAVEFORMATEXTENSIBLE stream_fmtex;
+ 
+     float *buf;
+ 
++    /* An update the endpoint had no room for is mixed here and dropped. */
++    float *drop_buf;
++    BOOL dropping;
++    UINT32 dropped;
++
+     UINT32 static_object_map[17];
+ 
+     struct list objects;
+@@ -311,8 +316,9 @@
+     TRACE("(%p) new ref %lu\n", This, ref);
+     if(!ref){
+         IAudioClient_Stop(This->client);
+-        if(This->update_frames != ~0 && This->update_frames > 0)
++        if(This->update_frames != ~0 && This->update_frames > 0 && !This->dropping)
+             IAudioRenderClient_ReleaseBuffer(This->render, This->update_frames, 0);
++        free(This->drop_buf);
+         IAudioRenderClient_Release(This->render);
+         IAudioClient_Release(This->client);
+         if(This->params.NotifyObject)
+@@ -382,7 +388,30 @@
+     FIXME("(%p)->()\n", This);
+     return E_NOTIMPL;
+ }
++
++/* Windows signals the stream event when a period of the endpoint buffer is
++ * free, and an update never fails for want of room. Wine's event timer keeps
++ * its own clock, so when the device drains late the buffer can still be full
++ * here. Wait up to two periods for room, and report whether there is some. */
++static BOOL wait_for_room(SpatialAudioStreamImpl *This)
++{
++    DWORD limit_ms = max(2 * MulDiv(This->period_frames, 1000,
++            This->stream_fmtex.Format.nSamplesPerSec), 2);
++    DWORD waited_ms = 0;
++    UINT32 pad;
+ 
++    for(;;){
++        if(FAILED(IAudioClient_GetCurrentPadding(This->client, &pad)))
++            return TRUE; /* GetBuffer reports the error */
++        if(pad <= This->buffer_frames && This->buffer_frames - pad >= This->period_frames)
++            return TRUE;
++        if(waited_ms >= limit_ms)
++            return FALSE;
++        Sleep(1);
++        ++waited_ms;
++    }
++}
++
+ static HRESULT WINAPI SAORS_BeginUpdatingAudioObjects(ISpatialAudioObjectRenderStream *iface,
+         UINT32 *dyn_count, UINT32 *frames)
+ {
+@@ -390,9 +419,12 @@
+     SpatialAudioStreamImpl *This = impl_from_ISpatialAudioObjectRenderStream(iface);
+     SpatialAudioObjectImpl *object;
+     HRESULT hr;
++    BOOL room;
+ 
+     TRACE("(%p)->(%p, %p)\n", This, dyn_count, frames);
+ 
++    room = This->period_frames == 0 || wait_for_room(This);
++
+     EnterCriticalSection(&This->lock);
+ 
+     if(This->update_frames != ~0){
+@@ -401,9 +433,19 @@
+     }
+ 
+     This->update_frames = This->period_frames;
++    This->dropping = FALSE;
+ 
+     if(This->update_frames > 0){
+-        hr = IAudioRenderClient_GetBuffer(This->render, This->update_frames, (BYTE **)&This->buf);
++        hr = room ? IAudioRenderClient_GetBuffer(This->render, This->update_frames, (BYTE **)&This->buf)
++                : AUDCLNT_E_BUFFER_TOO_LARGE;
++        /* Still no room: drop this update, a short glitch, rather than fail
++         * with an error applications take for a lost device. */
++        if(hr == AUDCLNT_E_BUFFER_TOO_LARGE && This->drop_buf){
++            WARN("device behind, dropping update %u\n", ++This->dropped);
++            This->buf = This->drop_buf;
++            This->dropping = TRUE;
++            hr = S_OK;
++        }
+         if(FAILED(hr)){
+             WARN("GetBuffer failed: %08lx\n", hr);
+             This->update_frames = ~0;
+@@ -459,7 +501,7 @@
+         return SPTLAUDCLNT_E_OUT_OF_ORDER;
+     }
+ 
+-    if(This->update_frames > 0){
++    if(This->update_frames > 0 && !This->dropping){
+         LIST_FOR_EACH_ENTRY(object, &This->objects, SpatialAudioObjectImpl, entry){
+             if(object->type != AudioObjectType_Dynamic)
+                 mix_static_object(This, object);
+@@ -473,6 +515,7 @@
+     }
+ 
+     This->update_frames = ~0;
++    This->dropping = FALSE;
+ 
+     LeaveCriticalSection(&This->lock);
+ 
+@@ -763,6 +806,16 @@
+     }
+ 
+     stream->period_frames = MulDiv(period, stream->stream_fmtex.Format.nSamplesPerSec, 10000000);
++
++    hr = IAudioClient_GetBufferSize(stream->client, &stream->buffer_frames);
++    if(FAILED(hr)){
++        WARN("GetBufferSize failed: %08lx\n", hr);
++        IAudioRenderClient_Release(stream->render);
++        IAudioClient_Release(stream->client);
++        return hr;
++    }
++    stream->drop_buf = calloc(stream->period_frames ? stream->period_frames : 1,
++            stream->stream_fmtex.Format.nBlockAlign);
+ 
+     return S_OK;
+ }

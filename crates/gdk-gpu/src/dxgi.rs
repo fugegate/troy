@@ -165,6 +165,15 @@ extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) ->
         shared_system_memory: standard,
         luid: [1, 0],
     };
+    // Diagnostics: once, whether the title reads the adapter's memory sizes.
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            dedicated_video_mb = gpu_optimal >> 20,
+            shared_system_mb = standard >> 20,
+            "DXGI adapter description read by the title"
+        );
+    });
     // SAFETY: checked non-null; the title passes room for the description.
     unsafe { out.write(description) };
     S_OK

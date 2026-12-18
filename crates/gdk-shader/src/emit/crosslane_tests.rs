@@ -299,12 +299,23 @@ fn ref_swizzle(offset: u16, exec: u32) -> [u32; 32] {
 }
 
 fn build_wave32_cs(pattern: MaskPattern, div: Divergence, op_words: &[u32]) -> HostShader {
+    build_wave32_cs_after(&[], pattern, div, op_words)
+}
+
+/// [`build_wave32_cs`] with `pre` run by every lane before the narrowing.
+fn build_wave32_cs_after(
+    pre: &[u32],
+    pattern: MaskPattern,
+    div: Divergence,
+    op_words: &[u32],
+) -> HostShader {
     let mut w = Vec::new();
     w.push(s_mov_b32(1, 0x80)); // s1 = 0
     w.extend_from_slice(&s_load_dwordx4(4, 0));
     w.extend_from_slice(&v_add_nc_u32_lit(1, 0x1000_0001, 0));
     w.extend_from_slice(&v_add_nc_u32_lit(2, 0xDEAD_0000, 0));
     w.extend_from_slice(&v_add_nc_u32_lit(3, 0x0001_0000, 0));
+    w.extend_from_slice(pre);
     match (pattern, div) {
         (MaskPattern::All, Divergence::Full) => {
             w.extend_from_slice(op_words);
@@ -941,6 +952,126 @@ fn ds_swizzle_b32_inactive_source_returns_zero_on_gpu() {
         })
         .collect();
     check_cases("ds_swizzle_b32", &items);
+}
+
+/// `v_writelane_b32` writes its lane whatever EXEC is and `v_readlane_b32`
+/// reads any lane, so a VGPR whose lanes hold scalars (spilled SGPRs, or a
+/// small array of scalars indexed by lane) reads back what was written even
+/// where the lane's own thread is outside EXEC. Lanes 3, 7, 11, ... are
+/// outside the branch (`0x77777777`); each case writes 9 (an SGPR or an
+/// inline constant) to lane 7 of `v3` (0x10000 + lane before) and reads lane
+/// 7 back (a constant or an SGPR lane number) into `v2`, in the branch or
+/// with the write before it. Every active lane must hold 9.
+#[test]
+fn lane_writes_and_reads_of_a_lane_outside_exec_match_rdna2_on_gpu() {
+    use super::halves_local_tests::{k, v, vop3};
+    const W: u16 = 0x361; // v_writelane_b32
+    const R: u16 = 0x360; // v_readlane_b32
+    let nine = s_mov_b32(21, 0x80 + 9); // s21 = 9
+    let seven = s_mov_b32(22, 0x80 + 7); // s22 = 7
+    let to_v2 = (0x3F << 25) | 2 << 17 | 0x01 << 9 | 20u32; // v_mov_b32 v2, s20
+    let w_sgpr = vop3(3, W, 21, k(7), 0); // v_writelane_b32 v3, s21, 7
+    let w_const = vop3(3, W, k(9), k(7), 0); // v_writelane_b32 v3, 9, 7
+    let r_const = vop3(20, R, v(3), k(7), 0); // v_readlane_b32 s20, v3, 7
+    let r_sgpr = vop3(20, R, v(3), 22, 0); // v_readlane_b32 s20, v3, s22
+    let cat = |parts: &[&[u32]]| parts.concat();
+    let want = {
+        let mut e = [0u32; 32];
+        for (lane, e) in e.iter_mut().enumerate() {
+            *e = if lane & 3 == 3 { 0xDEAD_0000 + lane as u32 } else { 9 };
+        }
+        e
+    };
+    let p = MaskPattern::ThreeOfFour;
+    let b = Divergence::Branched;
+    let cases: Vec<(&str, Vec<u32>, Vec<u32>)> = vec![
+        (
+            "write s21 and read lane 7 in the branch",
+            vec![nine],
+            cat(&[&w_sgpr, &r_const, &[to_v2]]),
+        ),
+        (
+            "write 9 and read lane 7 in the branch",
+            vec![],
+            cat(&[&w_const, &r_const, &[to_v2]]),
+        ),
+        (
+            "write s21 and read lane s22 in the branch",
+            vec![nine, seven],
+            cat(&[&w_sgpr, &r_sgpr, &[to_v2]]),
+        ),
+        (
+            "write 9 and read lane s22 in the branch",
+            vec![seven],
+            cat(&[&w_const, &r_sgpr, &[to_v2]]),
+        ),
+        (
+            "write s21 before, read lane 7 in the branch",
+            cat(&[&[nine], &w_sgpr]),
+            cat(&[&r_const, &[to_v2]]),
+        ),
+        (
+            "write 9 before, read lane s22 in the branch",
+            cat(&[&[seven], &w_const]),
+            cat(&[&r_sgpr, &[to_v2]]),
+        ),
+    ];
+    // A loop writes 1, 2, ... 9 to lane 7 (a join at its head); the branch
+    // reads lane s22 (7) after it.
+    let looped = cat(&[
+        &[seven, s_mov_b32(21, 0x80)], // s21 = 0
+        &[0x8015_8115],                // s_add_u32 s21, s21, 1
+        &w_sgpr,
+        &[0xBF0A_8915, 0xBF85_FFFB], // s_cmp_lt_u32 s21, 9; s_cbranch_scc1 -5
+    ]);
+    let mut cases = cases;
+    // The value written comes from a first-lane read in the branch (lane 0:
+    // 0x10000001), which no thread outside it can compute ahead.
+    let first = (0x3F << 25) | 21 << 17 | 0x02 << 9 | 0x101u32; // v_readfirstlane_b32 s21, v1
+    cases.push(("write a first-lane read and read lane 7 in the branch", vec![], cat(&[&[first], &w_sgpr, &r_const, &[to_v2]])));
+    cases.push(("write a first-lane read and read lane s22 in the branch", vec![seven], cat(&[&[first], &w_sgpr, &r_sgpr, &[to_v2]])));
+    cases.push(("lane 7 written in a loop, read lane s22 in the branch", looped, cat(&[&r_sgpr, &[to_v2]])));
+    // In the branch, a loop reads lane s22 (7) and then writes 1, 2, ... 9
+    // there: the first round reads what no lane write put there (its read
+    // is overwritten), the last one 8.
+    let read_first = cat(&[
+        &r_sgpr,
+        &[0x8015_8115], // s_add_u32 s21, s21, 1
+        &w_sgpr,
+        &[0xBF0A_8915, 0xBF85_FFF9], // s_cmp_lt_u32 s21, 9; s_cbranch_scc1 -7
+        &[to_v2],
+    ]);
+    let items_eight: Vec<_> = [(
+        "a loop reads lane s22 before it writes lane 7 in the branch",
+        build_wave32_cs_after(&[seven, s_mov_b32(21, 0x80)], p, b, &read_first),
+        {
+            let mut e = want;
+            for (lane, e) in e.iter_mut().enumerate() {
+                if lane & 3 != 3 {
+                    *e = 8;
+                }
+            }
+            e
+        },
+    )]
+    .into_iter()
+    .collect();
+    check_cases("lane slots outside EXEC, read before the write", &items_eight);
+    let items: Vec<_> = cases
+        .iter()
+        .map(|(label, pre, body)| {
+            let mut want = want;
+            if label.contains("first-lane") {
+                for (lane, e) in want.iter_mut().enumerate() {
+                    if lane & 3 != 3 {
+                        *e = 0x1000_0001;
+                    }
+                }
+            }
+            (*label, build_wave32_cs_after(pre, p, b, body), want)
+        })
+        .collect();
+    check_cases("lane slots outside EXEC", &items);
 }
 
 #[test]

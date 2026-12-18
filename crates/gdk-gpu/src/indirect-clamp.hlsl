@@ -42,7 +42,7 @@ uint clamped(uint at) {
     } else {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = args.Load3(at);
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        g = uint3(min(g.x, 65535u), 1u, 1u);
         cost = g.x * g.y * g.z * 128;
         dest.Store3(at, g);
     }

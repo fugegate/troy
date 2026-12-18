@@ -12,6 +12,13 @@ thread_local! {
     static CLEAN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the group size a compute program declares in place of its
+    /// own ([`Shader::finish`]).
+    pub(crate) static DECLARE: std::cell::Cell<Option<[u32; 3]>> = const { std::cell::Cell::new(None) };
+}
+
 /// Gives the programs this thread makes the clean-up passes `passes`
 /// ([`opt`]; `emit::Options::shader_clean`) until it is dropped, when the
 /// passes before it are back (mac).
@@ -19,7 +26,7 @@ pub(crate) struct CleanScope(u32);
 
 impl CleanScope {
     pub(crate) fn new(passes: u32) -> Self {
-        CleanScope(CLEAN.with(|c| c.replace(passes & opt::MODULE)))
+        CleanScope(CLEAN.with(|c| c.replace(clean_asked(passes))))
     }
 }
 
@@ -27,6 +34,21 @@ impl Drop for CleanScope {
     fn drop(&mut self) {
         CLEAN.with(|c| c.set(self.0));
     }
+}
+
+/// The clean-up bits a mask from the host asks for: its own, or for
+/// [`opt::ALL`] (what the host passes when `MACBOX_SHADER_CLEAN=1` names no
+/// passes) [`opt::DEFAULT`]. So every bit can be named, and none is on
+/// unasked, without the host knowing which are which.
+///
+/// The forms past those sixteen bits ([`opt::FORMS`]) are named by their
+/// own bits; the mask that names nothing asks for [`opt::DEFAULT_FORMS`].
+pub(crate) fn clean_asked(passes: u32) -> u32 {
+    if passes == opt::ALL {
+        return opt::DEFAULT | opt::DEFAULT_FORMS;
+    }
+    let low = if passes & opt::ALL == opt::ALL { opt::DEFAULT } else { passes & opt::ALL };
+    low | passes & opt::FORMS
 }
 
 /// Tests only: `MACBOX_SHADER_CLEAN_TESTS=1` (or a mask of [`opt`]'s
@@ -45,8 +67,8 @@ pub(crate) fn clean_in_tests() -> u32 {
             None => v.parse().ok(),
         };
         match n {
-            Some(1) => opt::ALL,
-            Some(n) => n & opt::MODULE,
+            Some(1) => opt::EXACT,
+            Some(n) => n & (opt::ALL | opt::FORMS),
             None => 0,
         }
     })
@@ -174,6 +196,8 @@ pub(crate) mod flags {
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const INT64: u64 = 1 << 20;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    /// Inline ray queries (`lower::rayquery`).
+    pub const RAY_QUERY: u64 = 1 << 25;
     pub const ATOMIC64_TYPED: u64 = 1 << 27;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
@@ -705,6 +729,15 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        // Tests (`scan_tests`, `MACBOX_SCAN_DECLARE`): a compute program
+        // declares another group size, so that the converted pipeline's
+        // thread limit shows what its registers allow.
+        #[cfg(test)]
+        if self.mesh.is_none() && self.gs.is_none() && self.threads.is_some()
+            && let Some(t) = DECLARE.with(std::cell::Cell::get)
+        {
+            self.threads = Some(t);
+        }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // Mac: the clean-up passes, before anything is declared about the
@@ -712,6 +745,11 @@ impl Shader {
         // what they left. Exact: the module computes the same values and
         // has the same effects for every input. Off by default.
         let passes = self.clean;
+        if passes != 0 {
+            // What the passes take a read to give, before any of them (and
+            // the tests' interpreter) looks at the module.
+            self.m.assume(passes);
+        }
         #[cfg(test)]
         let check = (passes != 0 && (opt::check::armed() || clean_in_tests() != 0))
             .then(|| opt::check::before(&self.m));
@@ -1065,9 +1103,20 @@ impl Shader {
         self.m.named_md("dx.entryPoints", vec![entry]);
 
         let bitcode = self.m.write();
+        // Mac (`Options::msl`): the module as Metal Shading Language too, a
+        // part of the container (`bitcode::msl`).
+        super::bitcode::msl::finished(&self.m, self.threads, compute);
+        let msl_part = match super::bitcode::msl::take_made() {
+            Some(Ok(source)) => Some(super::bitcode::msl::part(&source, self.threads.unwrap_or([1, 1, 1]))),
+            _ => None,
+        };
         #[cfg(test)]
         if let Some(before) = check {
             opt::check::after(&self.m, before, &bitcode, clean_in_tests() != 0);
+        }
+        #[cfg(test)]
+        if opt::stats::armed() {
+            opt::stats::note(&self.m, &bitcode);
         }
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
@@ -1099,6 +1148,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::RAY_QUERY != 0 {
+            features |= 0x10_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
@@ -1140,6 +1192,9 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
+        if let Some(p) = &msl_part {
+            parts.push((b"MSL0", p));
+        }
         container::build(&parts)
     }
 

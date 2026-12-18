@@ -17,7 +17,7 @@ pub enum Operand {
         dwords: u8,
     },
     Vector {
-        reg: u8,
+        reg: u16,
         dwords: u8,
     },
     /// Inline constant or read-only special source, by operand code
@@ -134,6 +134,71 @@ pub enum Fields {
     },
 }
 
+impl Fields {
+    /// Mac (`dual`): every VGPR named `by` registers on, or only the
+    /// destination's (`dst_only`).
+    pub fn shift_vgprs(&mut self, by: u16, dst_only: bool) {
+        let sh = |op: &mut Operand| {
+            if let Operand::Vector { reg, .. } = op {
+                *reg += by;
+            }
+        };
+        let sho = |op: &mut Option<Operand>| {
+            if let Some(op) = op {
+                if let Operand::Vector { reg, .. } = op {
+                    *reg += by;
+                }
+            }
+        };
+        match self {
+            Fields::Valu(v) => {
+                sho(&mut v.dst);
+                if !dst_only {
+                    v.src.iter_mut().for_each(sh);
+                }
+            }
+            Fields::Ds { dst, addr, data, .. } => {
+                sho(dst);
+                if !dst_only {
+                    sho(addr);
+                    data.iter_mut().for_each(sh);
+                }
+            }
+            Fields::Buffer { data, addr, .. } => {
+                sho(data);
+                if !dst_only {
+                    sh(addr);
+                }
+            }
+            Fields::Image { data, addr, .. } => {
+                sh(data);
+                if !dst_only {
+                    addr.iter_mut().for_each(sh);
+                }
+            }
+            Fields::Flat { dst, addr, data, .. } => {
+                sho(dst);
+                if !dst_only {
+                    sho(addr);
+                    sho(data);
+                }
+            }
+            Fields::Vintrp { dst, src, .. } => {
+                sh(dst);
+                if !dst_only {
+                    sh(src);
+                }
+            }
+            Fields::Exp { src, .. } => {
+                if !dst_only {
+                    src.iter_mut().for_each(sho);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// VOP1, VOP2, VOPC, VOP3 and VOP3P, with their SDWA and DPP forms.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Valu {
@@ -187,6 +252,14 @@ pub enum Dpp {
 impl Instruction {
     /// Decodes the operand fields. `wave64` sizes lane masks.
     pub fn fields(&self, wave64: bool) -> Fields {
+        let mut f = self.fields_unbanked(wave64);
+        if self.bank != 0 {
+            f.shift_vgprs(self.bank, self.bank_dst_only);
+        }
+        f
+    }
+
+    fn fields_unbanked(&self, wave64: bool) -> Fields {
         let name = self.name().unwrap_or("");
         let w = |i: usize| self.words.get(i).copied().unwrap_or(0);
         let (w0, w1) = (w(0), w(1));
@@ -683,7 +756,8 @@ fn scalar(code: u8, dwords: u8) -> Operand {
 
 fn vector(reg: u32, dwords: u8) -> Operand {
     Operand::Vector {
-        reg: reg as u8,
+        // The encoding's 8 bits (callers pass the field unmasked).
+        reg: (reg & 0xFF) as u16,
         dwords,
     }
 }

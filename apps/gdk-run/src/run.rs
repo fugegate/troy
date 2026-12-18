@@ -78,6 +78,7 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = gdk_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
+    let hash_bytes = *prepared.original_hash.as_bytes();
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     println!("build          {hash}");
     // Rosetta cannot resume masked vector stores when they fault partway.
@@ -182,10 +183,10 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     gdk_hle::modules::files::mount_at('T', &temp);
     gdk_hle::runtime::set_title(gdk_hle::runtime::Title { storage, ..title });
-    gdk_hle::console::set(match console {
+    gdk_hle::console::set(gdk_gpu::machine::console(match console {
         Console::SeriesX => gdk_hle::console::Console::SeriesX,
         Console::SeriesS => gdk_hle::console::Console::SeriesS,
-    });
+    }));
     println!("console        {}", gdk_hle::console::current().name());
     let dlls = gdk_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
@@ -227,6 +228,24 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // mac (`MACBOX_METAL_RT_NATIVE=1`, `gdk_gpu::hook_bvh_builder_symbol`):
+    // the executable's imports from the title's BVH builder library go
+    // through our watchers, which call the library's own functions.
+    struct BvhBuilderHooks<'a, R>(&'a R);
+    impl<R: gdk_loader::ImportResolver> gdk_loader::ImportResolver for BvhBuilderHooks<'_, R> {
+        fn resolve(&self, dll: &str, symbol: &gdk_pe::ImportSymbol) -> gdk_loader::Resolution {
+            let found = self.0.resolve(dll, symbol);
+            if dll.eq_ignore_ascii_case("XboxBvhBuilder.dll")
+                && let gdk_loader::Resolution::Found { address, provenance: gdk_loader::Provenance::Title } = found
+                && let gdk_pe::ImportSymbol::Name { name, .. } = symbol
+                && let Some(hook) = gdk_gpu::hook_bvh_builder_symbol(name, address)
+            {
+                return gdk_loader::Resolution::Found { address: hook, provenance: gdk_loader::Provenance::Hle };
+            }
+            found
+        }
+    }
+    let with_hooks = BvhBuilderHooks(&with_dlls);
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -243,7 +262,15 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    show(&exe_name, image.bind_imports(&with_hooks, policy)?);
+    // macOS port, title-specific: key-cap button prompts (`MACBOX_KBM_PROMPTS`,
+    // gdk_hle::prompts); only for a known build, before any title thread.
+    if execute {
+        // SAFETY: the image is mapped and bound, and no title thread runs yet.
+        if let Some(line) = unsafe { gdk_hle::prompts::install(&image, &hash_bytes) } {
+            println!("prompts        {line}");
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(0);
@@ -251,6 +278,9 @@ pub fn run(
     gdk_loader::report_crashes();
     gdk_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     gdk_hle::runtime::use_console_timers();
+    // `MACBOX_AUDIO_MUTE=1`: the title plays silently (test runs).
+    #[cfg(windows)]
+    gdk_hle::modules::audio::mute::apply();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {

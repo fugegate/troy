@@ -109,6 +109,13 @@ pub(crate) struct Plan {
     /// Whether `barriers` already order all intra-wave LDS accesses of a
     /// one-wave group (so `Lower::new` marks LDS as synced).
     pub syncs_lds: bool,
+    /// Mac (`Options::halves_group_skip`, `emit::walk`'s group skips):
+    /// branch blocks whose branch the whole group takes together, which
+    /// the analyses of what the group runs together
+    /// (`lower::together::blocks`, `lower::lds_rounds::met_with`) take as
+    /// decided for the group. Empty here: this module's own branches are
+    /// not given to them.
+    pub decided: Vec<bool>,
 }
 
 /// `input`'s program translated with single-console-wave regions lowered in
@@ -198,6 +205,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         branches: Map::default(),
         barriers: Set::default(),
         syncs_lds: false,
+        decided: Vec::new(),
     };
     let mut branch_specs: Vec<(usize, usize, usize)> = Vec::new();
     let mut lockstep_branch_flags = vec![false; n];
@@ -481,6 +489,7 @@ fn one_wave_exact(
         branches: Map::default(),
         barriers: Set::default(),
         syncs_lds: cs.lds_bytes() > 0,
+        decided: Vec::new(),
     };
 
     // Classify every reachable branch block.

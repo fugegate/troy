@@ -2026,6 +2026,9 @@ fn write_address(data: usize, index: usize, view: Option<&View>) {
 /// for programs that read a descriptor's dwords as data,
 /// `gdk_shader::emit::Options::descriptor_as_data`), else 0 as before.
 pub(super) fn address_words(view: Option<&View>, records: bool) -> [u32; 4] {
+    if let Some(location) = view.and_then(structure_location) {
+        return [location as u32, (location >> 32) as u32 & 0xFFFF, 0, 0];
+    }
     let address = view.and_then(buffer_range).map_or(0, |(a, _)| a);
     match view.and_then(texture_words) {
         Some(words) => words,
@@ -2040,6 +2043,34 @@ pub(super) fn address_words(view: Option<&View>, records: bool) -> [u32; 4] {
             0,
         ],
     }
+}
+
+/// A ray-tracing acceleration structure's shader view (dimension 11): the
+/// structure's address, its description's words 4-5
+/// (`RaytracingAccelerationStructure.Location`); for a view placed at
+/// memory with no location, the placement address. Such a view is no
+/// buffer view, so without this a program that reads its descriptor's
+/// address as a number (software BVH walks, `emit` "View addresses") reads
+/// 0 (or, placed on a buffer, a size-scaled garbage offset) and every ray
+/// it traces misses: interiors lose their indirect light.
+pub(crate) fn structure_location(view: &View) -> Option<u64> {
+    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    // MACBOX_RT_STRUCTURES=0 (A/B and opt-in speed, lossy): structure views
+    // get no address, as before the structure-address fix, so the title's
+    // software ray walks miss at once (cheap, but traced lighting is lost).
+    static REAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*REAL.get_or_init(|| std::env::var("MACBOX_RT_STRUCTURES").map_or(true, |v| v.trim() != "0")) {
+        return None;
+    }
+    let location = match view {
+        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => u64::from(desc[4]) | u64::from(desc[5]) << 32,
+        View::Placed(false, _, desc) if desc[1] == STRUCTURE => match u64::from(desc[4]) | u64::from(desc[5]) << 32 {
+            0 => u64::from(desc[10]) | u64::from(desc[11]) << 32,
+            location => location,
+        },
+        _ => return None,
+    };
+    (location != 0).then_some(location)
 }
 
 /// From macOS port : a buffer view's size as the console's
@@ -3750,6 +3781,35 @@ mod tests {
         assert_eq!((u64::from(lo) | u64::from(hi) << 32, two, three), (address, 4, 0));
         assert_eq!(address_words(Some(&view), false), [lo, hi, 0, 0], "as before without it");
         assert_eq!(address_words(None, true), [0; 4]);
+    }
+
+    /// A ray-tracing structure's view gives programs reading its
+    /// descriptor's address the structure's address, not 0.
+    #[test]
+    fn a_structure_views_address_is_its_location() {
+        let location = 0x1_2345_6700u64;
+        let mut desc = [0u32; 10];
+        (desc[1], desc[4], desc[5]) = (11, location as u32, (location >> 32) as u32);
+        let view = View::Shader(0, Some(desc));
+        assert_eq!(structure_location(&view), Some(location));
+        assert_eq!(address_words(Some(&view), true), [location as u32, 1, 0, 0]);
+        assert_eq!(address_words(Some(&view), false), [location as u32, 1, 0, 0]);
+        // Placed on a buffer: its location, not a buffer range scaled from it.
+        let mut resource = [0u32; 14];
+        (resource[0], resource[4]) = (1, 64);
+        let mut placed = [0u32; 16];
+        placed[..10].copy_from_slice(&desc);
+        (placed[10], placed[11]) = (0x9000, 0xd);
+        assert_eq!(structure_location(&View::Placed(false, resource, placed)), Some(location));
+        // Placed with no location: the placement address.
+        (placed[4], placed[5]) = (0, 0);
+        assert_eq!(structure_location(&View::Placed(false, resource, placed)), Some(0xd_0000_9000));
+        // Another dimension, no location, or a UAV: not a structure.
+        desc[1] = 1;
+        assert_eq!(structure_location(&View::Shader(0, Some(desc))), None);
+        assert_eq!(structure_location(&View::Shader(0, Some([0, 11, 0, 0, 0, 0, 0, 0, 0, 0]))), None);
+        assert_eq!(structure_location(&View::Shader(0, None)), None);
+        assert_eq!(structure_location(&View::Placed(true, resource, placed)), None);
     }
 
     /// Dynamic slots stay taken until given back, and runs do not wrap.

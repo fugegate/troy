@@ -643,6 +643,9 @@ fn to_half(x: f32) -> u32 {
         return 0;
     }
     let bits = x.to_bits();
+    if !x.is_finite() {
+        return (bits >> 16 & 0x8000) | if x.is_nan() { 0x7E00 } else { 0x7C00 };
+    }
     let e = (bits >> 23 & 0xFF) as i32 - 127 + 15;
     (bits >> 16 & 0x8000) | (e as u32) << 10 | (bits >> 13 & 0x3FF)
 }
@@ -691,6 +694,8 @@ fn case(rng: &mut Rng) -> (Vec<u32>, u32, Ray) {
                     // A plane through the origin (rays with a zero direction
                     // component lie in it).
                     1 => b[rng.below(6) as usize] = origin[rng.below(3) as usize],
+                    // A NaN or infinite plane (empty children hold such boxes).
+                    2 => b[rng.below(6) as usize] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][rng.below(3) as usize],
                     _ => {}
                 }
                 if ty == 4 {

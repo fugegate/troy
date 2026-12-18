@@ -333,12 +333,36 @@ const CHUNK_BLOCKS: usize = 1 << 14;
 /// Chunk buffers in flight between the two threads.
 const CHUNKS_IN_FLIGHT: usize = 3;
 
+/// [`decode`] for a process that does nothing else (the native helper,
+/// `bcpack-helper`): from 1024 blocks on (16 KiB of BC7) the blocks are
+/// rebuilt on a second thread while the lanes decode, in chunks of a quarter
+/// of the blocks (256 to [`CHUNK_BLOCKS`]), so a small request overlaps the
+/// two halves as a large one does. The same bytes as [`decode`].
+pub fn decode_overlapped(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    let block = if bc == 1 || bc == 4 { 8 } else { 16 };
+    let blocks = dst.len() / block;
+    let chunk = (blocks / 4).clamp(256, CHUNK_BLOCKS);
+    decode_chunked(bc, src, dst, tables, blocks >= 1024, chunk)
+}
+
 fn decode_with(
     bc: u8,
     src: &[u8],
     dst: &mut [u8],
     tables: &Tables,
     pipelined: bool,
+) -> Result<(), Error> {
+    decode_chunked(bc, src, dst, tables, pipelined, CHUNK_BLOCKS)
+}
+
+/// [`decode_with`] in chunks of `chunk_blocks` blocks.
+fn decode_chunked(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    pipelined: bool,
+    chunk_blocks: usize,
 ) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
@@ -352,7 +376,7 @@ fn decode_with(
     let (widths, per) = layout(bc);
     let stride = widths.len() * per;
     let mut rebuild = Rebuild::new(bc, tables);
-    let chunk = CHUNK_BLOCKS.min(blocks);
+    let chunk = chunk_blocks.clamp(1, CHUNK_BLOCKS).min(blocks);
     if !pipelined || blocks <= chunk {
         let mut records = vec![0u8; chunk * stride];
         let mut first = 0;
@@ -428,7 +452,7 @@ fn decode_with(
     })
     .or_else(|e| match e {
         Some(e) => Err(e),
-        None => decode_with(bc, src, dst, tables, false),
+        None => decode_chunked(bc, src, dst, tables, false, chunk_blocks),
     })
 }
 
@@ -2285,6 +2309,9 @@ mod tests {
                         "BC{bc}: {blocks} blocks, pipelined {pipelined}"
                     );
                 }
+                let mut got = vec![0u8; blocks * block];
+                decode_overlapped(bc, &src, &mut got, &t).unwrap();
+                assert!(got == want, "BC{bc}: {blocks} blocks, overlapped");
                 if blocks < CHUNK_BLOCKS {
                     continue;
                 }
@@ -2300,6 +2327,12 @@ mod tests {
                     for pipelined in [false, true] {
                         let mut got = vec![0u8; blocks * block];
                         let got = decode_with(bc, broken, &mut got, &t, pipelined).map(|()| got);
+                        let mut also = vec![0u8; blocks * block];
+                        let also = decode_overlapped(bc, broken, &mut also, &t).map(|()| also);
+                        assert!(
+                            also.as_ref().ok() == want.as_ref().ok(),
+                            "BC{bc}: {blocks} blocks, broken, overlapped"
+                        );
                         // Both fail, or both give the same bytes. (Which error
                         // comes first may differ: chunks rebuild before the
                         // lanes reach the end.)

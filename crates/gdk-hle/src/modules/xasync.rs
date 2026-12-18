@@ -135,21 +135,46 @@ impl Port {
     /// The next queued task, waiting up to `timeout_ms`, or until `ended`
     /// (checked whenever the port is woken) says no task will come.
     fn take(&self, timeout_ms: u32, ended: impl Fn() -> bool) -> Option<Task> {
-        let waiting = |t: &mut VecDeque<Task>| t.is_empty() && !ended();
-        let tasks = lock(&self.tasks);
-        let mut tasks = if timeout_ms == INFINITE {
-            self.ready
-                .wait_while(tasks, waiting)
-                .unwrap_or_else(|e| e.into_inner())
-        } else {
-            let timeout = Duration::from_millis(timeout_ms.into());
-            self.ready
-                .wait_timeout_while(tasks, timeout, waiting)
-                .unwrap_or_else(|e| e.into_inner())
-                .0
-        };
+        let end = (timeout_ms != INFINITE)
+            .then(|| std::time::Instant::now() + Duration::from_millis(timeout_ms.into()));
+        let mut tasks = lock(&self.tasks);
+        while tasks.is_empty() && !ended() {
+            let Some(slice) = recheck_slice(end, std::time::Instant::now()) else {
+                break;
+            };
+            tasks = self.ready.wait_timeout(tasks, slice).unwrap_or_else(|e| e.into_inner()).0;
+        }
         tasks.pop_front()
     }
+}
+
+/// The longest any wait here sleeps before it looks again by itself at what
+/// it waits for: a wake that never arrives then costs this long, not the
+/// rest of the run. (Under Wine a thread has been seen to stay in
+/// `WaitOnAddress` after the value it waits on changed, until something
+/// else interrupted it.)
+const RECHECK: Duration = Duration::from_millis(50);
+
+/// How long to sleep at `now` in a wait that ends at `end` (`None`: never):
+/// [`RECHECK`] at most, and `None` once the wait has ended.
+fn recheck_slice(end: Option<std::time::Instant>, now: std::time::Instant) -> Option<Duration> {
+    match end {
+        None => Some(RECHECK),
+        Some(end) => Some(end.saturating_duration_since(now).min(RECHECK)).filter(|d| !d.is_zero()),
+    }
+}
+
+/// Waits on `condvar` until `waiting` says no, looking again every
+/// [`RECHECK`] whether woken or not.
+fn wait_rechecking<'a, T>(
+    condvar: &Condvar,
+    mut guard: std::sync::MutexGuard<'a, T>,
+    mut waiting: impl FnMut(&mut T) -> bool,
+) -> std::sync::MutexGuard<'a, T> {
+    while waiting(&mut guard) {
+        guard = condvar.wait_timeout(guard, RECHECK).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    guard
 }
 
 /// The thread pool behind thread-pool ports: idle workers are reused, and a
@@ -182,7 +207,7 @@ impl Pool {
         loop {
             while state.0.is_empty() {
                 state.1 += 1;
-                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                state = self.ready.wait_timeout(state, RECHECK).unwrap_or_else(|e| e.into_inner()).0;
                 state.1 -= 1;
             }
             let task = state.0.pop_front();
@@ -502,9 +527,149 @@ struct Call {
     /// The status is published.
     done: Mutex<bool>,
     finished: Condvar,
+    /// mac: `MACBOX_ASYNC_AUDIT`: when the call began, when its work was
+    /// scheduled and began to run (ms after the begin, plus one; 0: not
+    /// yet), and whether the audit has said it.
+    began: std::time::Instant,
+    scheduled_ms: AtomicU64,
+    working_ms: AtomicU64,
+    said: AtomicBool,
+}
+
+/// mac: `MACBOX_ASYNC_AUDIT=<seconds>` (off by default, log only): every
+/// async call still pending after `<seconds>` is logged once, with its
+/// provider and identity (addresses: the log's `image mapped base` lines
+/// name the title's), its queue's ports and whether its work was scheduled
+/// or ran; and it is logged again when it completes. A title that polls a
+/// call nothing completes (a frame that does not come while it waits) is
+/// named that way.
+fn audit_after() -> Option<Duration> {
+    static AFTER: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *AFTER.get_or_init(|| {
+        let after = audit_rule(std::env::var("MACBOX_ASYNC_AUDIT").ok().as_deref());
+        if let Some(after) = after {
+            tracing::info!(
+                seconds = after.as_secs_f64(),
+                "MACBOX_ASYNC_AUDIT: async calls pending this long are logged, and again when they complete"
+            );
+            let _ = std::thread::Builder::new()
+                .name("async audit".into())
+                .spawn(move || audit(after));
+        }
+        after
+    })
+}
+
+/// [`audit_after`]'s rule: seconds from 0.1 to 600; anything else is off.
+fn audit_rule(value: Option<&str>) -> Option<Duration> {
+    let secs: f64 = value?.trim().parse().ok()?;
+    (secs.is_finite() && (0.1..=600.0).contains(&secs)).then(|| Duration::from_secs_f64(secs))
+}
+
+/// What a port is and holds, for the audit.
+fn port_text(port: &Port) -> String {
+    let queued = port.tasks.try_lock().map(|t| t.len().to_string()).unwrap_or_else(|_| "?".into());
+    format!("{:?} ({queued} queued)", port.mode)
+}
+
+/// mac: `MACBOX_ASYNC_AUDIT`: calls begun and failed since the last
+/// window, by identity (a call that fails at once is never pending, so a
+/// title retrying one in a loop shows only here).
+static BEGUN: LazyLock<Mutex<HashMap<usize, (u32, u32)>>> = LazyLock::new(Default::default);
+const COUNT_WINDOW: Duration = Duration::from_secs(5);
+
+/// mac: `MACBOX_ASYNC_AUDIT`: names of our own calls' identities (the line
+/// of ours that finished them), for the audit's lines.
+static NAMES: LazyLock<Mutex<HashMap<usize, String>>> = LazyLock::new(Default::default);
+
+/// An identity as the audit says it: our line's name, or its address.
+fn identity_text(identity: usize) -> String {
+    match lock(&NAMES).get(&identity) {
+        Some(name) => format!("{name} ({identity:#x})"),
+        None => format!("{identity:#x}"),
+    }
+}
+
+/// Counts a begin (`failed`: false) or a failure (`true`) of `identity`.
+fn count_call(identity: usize, failed: bool) {
+    let mut begun = lock(&BEGUN);
+    let entry = begun.entry(identity).or_default();
+    if failed {
+        entry.1 += 1;
+    } else {
+        entry.0 += 1;
+    }
+}
+
+/// The window's counts as the audit says them: most begun first.
+fn counts_text(counts: &HashMap<usize, (u32, u32)>) -> String {
+    let mut list: Vec<(&usize, &(u32, u32))> = counts.iter().collect();
+    list.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+    list.iter()
+        .take(12)
+        .map(|(identity, (begun, failed))| format!("{}: {begun} begun, {failed} failed", identity_text(**identity)))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The audit's thread: once a second, the calls pending too long; every
+/// [`COUNT_WINDOW`], the calls begun.
+fn audit(after: Duration) {
+    let mut window = std::time::Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        if window.elapsed() >= COUNT_WINDOW {
+            let counts = std::mem::take(&mut *lock(&BEGUN));
+            if !counts.is_empty() {
+                tracing::info!(
+                    seconds = format_args!("{:.1}", window.elapsed().as_secs_f64()),
+                    "async audit (MACBOX_ASYNC_AUDIT): calls begun by identity: {}",
+                    counts_text(&counts)
+                );
+            }
+            window = std::time::Instant::now();
+        }
+        let pending: Vec<(usize, Arc<Call>)> = lock(&CALLS)
+            .iter()
+            .filter(|(_, c)| c.began.elapsed() >= after && !c.said.load(Ordering::Relaxed))
+            .map(|(&b, c)| (b, c.clone()))
+            .collect();
+        let in_flight = lock(&CALLS).len();
+        for (block, call) in pending {
+            if *lock(&call.done) || call.said.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let when = |ms: u64| if ms == 0 { "no".to_string() } else { format!("{} ms after the begin", ms - 1) };
+            // SAFETY: a block in flight is valid; its queue handle is read only.
+            let handle = unsafe { (*(block as *mut AsyncBlock)).queue };
+            let ports = queue(handle).map_or_else(
+                || "the process queue (or none)".to_string(),
+                |q| format!("work {}, completion {}", port_text(&q.ports[WORK as usize]), port_text(&q.ports[COMPLETION as usize])),
+            );
+            tracing::warn!(
+                pending_s = format_args!("{:.1}", call.began.elapsed().as_secs_f64()),
+                provider = format_args!("{:#x}", call.provider as usize),
+                identity = identity_text(call.identity).as_str(),
+                context = format_args!("{:#x}", call.context),
+                block = format_args!("{block:#x}"),
+                queue = format_args!("{:#x}", handle as usize),
+                scheduled = when(call.scheduled_ms.load(Ordering::Relaxed)).as_str(),
+                work_ran = when(call.working_ms.load(Ordering::Relaxed)).as_str(),
+                in_flight,
+                "async audit (MACBOX_ASYNC_AUDIT): a call is still pending; its queue: {ports}"
+            );
+        }
+    }
 }
 
 impl Call {
+    /// mac: `MACBOX_ASYNC_AUDIT`: ms after the begin, plus one, for the marks.
+    fn mark(&self, at: &AtomicU64) {
+        if audit_after().is_some() {
+            let _ = at.compare_exchange(0, self.began.elapsed().as_millis() as u64 + 1, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
     fn provider(
         &self,
         op: u32,
@@ -601,7 +766,15 @@ pub fn XAsyncBegin(
         claimed: AtomicBool::new(false),
         done: Mutex::new(false),
         finished: Condvar::new(),
+        began: std::time::Instant::now(),
+        scheduled_ms: AtomicU64::new(0),
+        working_ms: AtomicU64::new(0),
+        said: AtomicBool::new(false),
     });
+    // mac: starts the audit's thread once, with the switch.
+    if audit_after().is_some() {
+        count_call(identity as usize, false);
+    }
     lock(&CALLS).insert(block as usize, call.clone());
     // A failed begin fails the call, so the completion routine still runs.
     let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
@@ -628,6 +801,7 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
         let hr = if canceled {
             E_ABORT
         } else {
+            call.mark(&call.working_ms);
             call.provider(OP_DO_WORK, block, 0, std::ptr::null_mut())
         };
         complete_call(&call, block, hr, 0);
@@ -643,6 +817,7 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
+    call.mark(&call.scheduled_ms);
     let context = Box::into_raw(Box::new(Work { call, block }));
     let hr = queue.submit(WORK, delay_ms, Task::new(context.cast(), work));
     if hr < 0 {
@@ -679,6 +854,18 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     if call.claimed.swap(true, Ordering::AcqRel) {
         return;
     }
+    if result < 0 && audit_after().is_some() {
+        count_call(call.identity, true);
+    }
+    if call.said.load(Ordering::Acquire) {
+        tracing::warn!(
+            after_s = format_args!("{:.1}", call.began.elapsed().as_secs_f64()),
+            provider = format_args!("{:#x}", call.provider as usize),
+            identity = identity_text(call.identity).as_str(),
+            result = format_args!("{:#x}", result as u32),
+            "async audit (MACBOX_ASYNC_AUDIT): a call said pending completed"
+        );
+    }
     // Read before publishing: once the status is set, the title may free
     // the block.
     // SAFETY: a block in flight is valid.
@@ -711,17 +898,13 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
     if wait {
         if let Some(call) = call(block) {
             let done = lock(&call.done);
-            drop(call.finished.wait_while(done, |d| !*d));
+            drop(wait_rechecking(&call.finished, done, |d| !*d));
         } else {
             // A failing call leaves the table before its status is published
             // (its cleanup must run while the block is still the title's), so
             // a pending status here means it is completing right now.
             let published = lock(&PUBLISHED.0);
-            drop(
-                PUBLISHED
-                    .1
-                    .wait_while(published, |_| status(block) == E_PENDING),
-            );
+            drop(wait_rechecking(&PUBLISHED.1, published, |_| status(block) == E_PENDING));
         }
     }
     status(block)
@@ -799,6 +982,7 @@ pub fn XAsyncGetResult(
 
 /// Starts a call on `block` that is already over: it completes with `hr`
 /// and no result data, through the block's completion port as usual.
+#[track_caller]
 pub fn finished(block: *mut AsyncBlock, identity: *const c_void, hr: HRESULT) -> HRESULT {
     finished_with(
         block,
@@ -809,6 +993,7 @@ pub fn finished(block: *mut AsyncBlock, identity: *const c_void, hr: HRESULT) ->
 
 /// Like [`finished`], with the bytes `XAsyncGetResult` hands out for
 /// `identity` (an error has none).
+#[track_caller]
 pub fn finished_with(
     block: *mut AsyncBlock,
     identity: *const c_void,
@@ -842,6 +1027,13 @@ pub fn finished_with(
             _ => {}
         }
         S_OK
+    }
+    if audit_after().is_some() {
+        // mac: our calls' identities are anonymous statics: the audit names
+        // them by the module line that finished them.
+        let at = std::panic::Location::caller();
+        let file = at.file().rsplit(['/', '\\']).next().unwrap_or(at.file());
+        lock(&NAMES).entry(identity as usize).or_insert_with(|| format!("{file}:{}", at.line()));
     }
     let context = Box::into_raw(Box::new(result));
     let hr = XAsyncBegin(
@@ -1143,6 +1335,24 @@ static VTABLE: Methods<31> = Methods([
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The audit's window line: most begun first, with failures.
+    #[test]
+    fn async_audit_counts_list_the_most_begun_first() {
+        let counts: HashMap<usize, (u32, u32)> = [(0x10, (2, 0)), (0x20, (40, 40))].into_iter().collect();
+        assert_eq!(counts_text(&counts), "0x20: 40 begun, 40 failed; 0x10: 2 begun, 0 failed");
+    }
+
+    /// `MACBOX_ASYNC_AUDIT`: seconds from 0.1 to 600, else off.
+    #[test]
+    fn async_audit_takes_seconds_from_a_tenth_to_600() {
+        assert_eq!(audit_rule(None), None);
+        assert_eq!(audit_rule(Some("0")), None);
+        assert_eq!(audit_rule(Some("x")), None);
+        assert_eq!(audit_rule(Some("601")), None);
+        assert_eq!(audit_rule(Some(" 5 ")), Some(Duration::from_secs(5)));
+        assert_eq!(audit_rule(Some("0.5")), Some(Duration::from_millis(500)));
+    }
     use std::sync::atomic::AtomicU32;
 
     fn slot<F: Copy>(offset: usize) -> F {
@@ -1155,6 +1365,67 @@ mod tests {
             if canceled { 100 } else { context as u32 },
             Ordering::SeqCst,
         );
+    }
+
+    #[test]
+    fn waits_look_again_every_recheck() {
+        let now = std::time::Instant::now();
+        // No end: always one more slice.
+        assert_eq!(recheck_slice(None, now), Some(RECHECK));
+        // A far end: a whole slice; a near one: what is left; past: over.
+        assert_eq!(recheck_slice(Some(now + Duration::from_secs(9)), now), Some(RECHECK));
+        assert_eq!(
+            recheck_slice(Some(now + Duration::from_millis(7)), now),
+            Some(Duration::from_millis(7))
+        );
+        assert_eq!(recheck_slice(Some(now), now), None);
+        assert_eq!(recheck_slice(Some(now), now + Duration::from_secs(1)), None);
+    }
+
+    static LOST: AtomicU32 = AtomicU32::new(0);
+    extern "system" fn lost(context: *mut c_void, _: bool) {
+        LOST.fetch_add(context as u32, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn tasks_nobody_woke_a_worker_for_still_run() {
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let since = std::time::Instant::now();
+            while !done() {
+                assert!(since.elapsed() < Duration::from_secs(5), "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // The pool: one task the usual way, so a worker exists and goes idle.
+        POOL.submit(Task::new(0x10 as *mut c_void, lost));
+        wait_for("the first task never ran", &|| LOST.load(Ordering::SeqCst) & 0x10 != 0);
+        wait_for("no worker went idle", &|| lock(&POOL.state).1 > 0);
+        // Then one whose wake is lost: queued with no notify at all.
+        lock(&POOL.state).0.push_back(Task::new(0x20 as *mut c_void, lost));
+        wait_for("a task nobody woke a worker for never ran", &|| LOST.load(Ordering::SeqCst) & 0x20 != 0);
+
+        // A manual port's waiter: the task arrives with no notify.
+        let port = Port::new(Mode::Manual);
+        let taker = port.clone();
+        let took = std::thread::spawn(move || taker.take(INFINITE, || false).is_some());
+        std::thread::sleep(Duration::from_millis(100));
+        lock(&port.tasks).push_back(Task::new(0x40 as *mut c_void, lost));
+        wait_for("a waiter nobody woke never took its task", &|| took.is_finished());
+        assert!(took.join().unwrap());
+
+        // A waiter for a flag set with no notify, as `XAsyncGetStatus(wait)`.
+        let pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let waiter = pair.clone();
+        let waited = std::thread::spawn(move || {
+            drop(wait_rechecking(&waiter.1, lock(&waiter.0), |done| !*done));
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        *lock(&pair.0) = true;
+        wait_for("a status waiter nobody woke never returned", &|| waited.is_finished());
+        // A timed take still ends on time with nothing queued.
+        let since = std::time::Instant::now();
+        assert!(Port::new(Mode::Manual).take(120, || false).is_none());
+        assert!(since.elapsed() >= Duration::from_millis(120));
     }
 
     #[test]

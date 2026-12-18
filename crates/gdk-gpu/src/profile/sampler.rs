@@ -14,10 +14,19 @@
 //! gives, never beyond it, and only when the pointer lies inside that
 //! stack (a thread on another stack is taken by its instruction pointer
 //! alone).
+//!
+//! `GetThreadContext` has no time limit, and under Wine it can wait long
+//! for the stopped thread's registers (one look in a run was held 48 s,
+//! until a debugger attached). So a second thread, the guard, watches the
+//! look in progress ([`HOLD_SINCE`]) and lets the held thread go after
+//! `MACBOX_PROFILE_HOLD_MS`; whichever of the two takes the look's token
+//! resumes the thread, never both, and the sampler stops.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::{Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -26,8 +35,8 @@ use windows_sys::Wdk::System::Threading::{
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext, ReadProcessMemory,
-    RtlLookupFunctionEntry,
+    CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext, IsDebuggerPresent,
+    ReadProcessMemory, RtlLookupFunctionEntry,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
@@ -58,6 +67,122 @@ const ACCESS: u32 = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_IN
 const STILL_ACTIVE: u32 = 259;
 /// Samples in a row in a wait that make a thread a waiting one.
 const WAITING_AFTER: u32 = 4;
+/// mac: samples in a row in a wait that make a thread one long in a wait
+/// (at the waiting threads' 16 rounds a look, about a second of nothing
+/// but waiting: a worker that wakes every frame does not get there).
+const ASLEEP_AFTER: u32 = 64;
+
+/// mac: `MACBOX_PROFILE_ON_STALL`: distinct stacks kept per thread, how
+/// often a thread long in a wait is looked at during the stall (rounds),
+/// and how often an armed sampler checks for one.
+const STALL_STACKS: usize = 8;
+const STALL_ASLEEP: u32 = 250;
+const STALL_POLL: Duration = Duration::from_millis(50);
+/// mac: the look in progress, for the guard: when it began (microseconds
+/// on [`GUARD_CLOCK`], never 0; 0: no look), and the thread's handle and
+/// id. The sampler stores the handle and id, then the time, before it
+/// suspends the thread; whoever swaps the time back to 0 resumes it.
+static HOLD_SINCE: AtomicU64 = AtomicU64::new(0);
+static HOLD_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static HOLD_ID: AtomicU32 = AtomicU32::new(0);
+/// mac: what the guard did with a look it ended: 0 nothing yet, 1 it is
+/// resuming the thread, 2 it resumed a suspended thread, 3 its resume
+/// found the thread not suspended (the sampler's suspension had not
+/// landed: the sampler undoes it itself).
+static BROKEN: AtomicU32 = AtomicU32::new(0);
+/// mac: how long the ended look had been held (microseconds).
+static BROKEN_HELD_US: AtomicU64 = AtomicU64::new(0);
+/// mac: the sampler saw that the guard ended its look, and goes on.
+static BROKEN_SEEN: AtomicBool = AtomicBool::new(false);
+/// mac: the sampler's thread id, for the guard; and the guard's end.
+static SAMPLER_ID: AtomicU32 = AtomicU32::new(0);
+static GUARD_STOP: AtomicBool = AtomicBool::new(false);
+static GUARD_CLOCK: OnceLock<Instant> = OnceLock::new();
+
+/// Microseconds on the guard's clock, never 0. No lock, no allocation.
+fn guard_us() -> u64 {
+    GUARD_CLOCK
+        .get()
+        .map_or(1, |clock| clock.elapsed().as_micros() as u64 + 1)
+}
+
+/// mac: one check by the guard: if a look has held its thread `limit_us`
+/// or longer, takes the look from the sampler and lets the thread go.
+/// The thread's id and the microseconds it was held, if it did.
+fn guard_check(limit_us: u64) -> Option<(u32, u64)> {
+    let since = HOLD_SINCE.load(SeqCst);
+    if since == 0 {
+        return None;
+    }
+    let held = guard_us().saturating_sub(since);
+    if held < limit_us {
+        return None;
+    }
+    // The handle and id of the look that began at `since`: the sampler
+    // stores new ones only after the time went back to 0, and then the
+    // exchange below fails.
+    let (handle, id) = (HOLD_HANDLE.load(SeqCst), HOLD_ID.load(SeqCst));
+    if HOLD_SINCE
+        .compare_exchange(since, 0, SeqCst, SeqCst)
+        .is_err()
+    {
+        return None;
+    }
+    BROKEN_HELD_US.store(held, SeqCst);
+    BROKEN.store(1, SeqCst);
+    // SAFETY: the sampler's handle to the thread, which it keeps open
+    // until it has seen `BROKEN` settle.
+    let before = unsafe { ResumeThread(handle as HANDLE) };
+    BROKEN.store(if before == 0 || before == u32::MAX { 3 } else { 2 }, SeqCst);
+    Some((id, held))
+}
+
+/// mac: the guard's thread: checks the look in progress a few times within
+/// the limit. After it ended a look it nudges the sampler once, should
+/// that still wait inside the look (a suspension and resumption make
+/// Wine's wait look at its object again), and ends.
+fn guard(limit: Duration) {
+    let limit_us = limit.as_micros() as u64;
+    let nap = (limit / 4).clamp(Duration::from_millis(1), Duration::from_millis(20));
+    while !GUARD_STOP.load(Relaxed) {
+        std::thread::sleep(nap);
+        let Some((id, held)) = guard_check(limit_us) else {
+            continue;
+        };
+        tracing::warn!(
+            thread = id,
+            held_ms = held / 1000,
+            limit_ms = limit.as_millis() as u64,
+            "profile: a look held a thread too long (MACBOX_PROFILE_HOLD_MS): the guard let the thread go; the \
+             sampler stops"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        if !BROKEN_SEEN.load(SeqCst) {
+            let sampler = SAMPLER_ID.load(Relaxed);
+            // SAFETY: a handle of ours to our own sampling thread, closed
+            // here; a suspension and resumption of a thread that takes no
+            // exceptions.
+            unsafe {
+                let handle = OpenThread(THREAD_SUSPEND_RESUME, 0, sampler);
+                if !handle.is_null() {
+                    if SuspendThread(handle) != u32::MAX {
+                        ResumeThread(handle);
+                    }
+                    CloseHandle(handle);
+                }
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            if !BROKEN_SEEN.load(SeqCst) {
+                tracing::warn!(
+                    thread = id,
+                    "profile: the sampler still waits inside that look: no more samples and no final report; the \
+                     title's thread is not held"
+                );
+            }
+        }
+        return;
+    }
+}
 /// A gap between a thread's samples longer than this is not counted (the
 /// sampler stood still: it wrote its report, say).
 const MAX_GAP_US: u64 = 200_000;
@@ -186,6 +311,11 @@ struct Watched {
     next_us: u64,
     looks: u64,
     totals: Totals,
+    /// mac: `MACBOX_PROFILE_ON_STALL`: its distinct stacks (innermost
+    /// first), how many samples each, and what it was doing; samples whose
+    /// stack found no room.
+    stacks: Vec<(Vec<u64>, u32, State)>,
+    stacks_other: u32,
 }
 
 /// mac: what a sampled thread was doing.
@@ -257,6 +387,10 @@ pub(super) struct Sampler {
     quiet_rounds: u64,
     /// Watched threads that ended as Wine ends one after a nested exception.
     lost: Vec<u32>,
+    /// mac: rounds left out because a debugger was attached.
+    debugged_rounds: u64,
+    /// mac: the look the guard ended: the thread and the milliseconds held.
+    stuck: Option<(u32, f64)>,
     /// Threads expected lost by the looks so far.
     risked: f64,
     /// Since when exceptions are marked; the last measure of the rates.
@@ -271,6 +405,14 @@ pub(super) struct Sampler {
     written_at: Instant,
     write_failed: bool,
     done: bool,
+    /// mac: `MACBOX_PROFILE_ON_STALL`: frames presented when last seen to
+    /// change, and when; when the window began (seconds since `clock`);
+    /// the stall that opened it (seconds without a present, frame).
+    stall_presented: u64,
+    stall_changed: Instant,
+    window_s: f64,
+    stalled: Option<(f64, u64)>,
+    stall_listed: bool,
 }
 
 // SAFETY: the handles and the stack copy belong to the process, not to a
@@ -285,10 +427,18 @@ unsafe extern "C" {
 
 /// Starts the sampling thread.
 pub(super) fn start(config: Config, title: Vec<(String, u64, u64)>) -> Result<(), String> {
+    let hold = Duration::from_secs_f64(config.hold_ms / 1000.0);
     let sampler = Sampler::new(config, title)?;
     SAMPLER
         .set(Mutex::new(sampler))
         .map_err(|_| "already started".to_string())?;
+    if !hold.is_zero() {
+        // The guard first: no look without it.
+        std::thread::Builder::new()
+            .name("macbox-profile-guard".into())
+            .spawn(move || guard(hold))
+            .map_err(|e| format!("no guard thread: {e}"))?;
+    }
     std::thread::Builder::new()
         .name("macbox-profile".into())
         .spawn(run)
@@ -364,6 +514,7 @@ extern "C" fn at_exit() {
 
 impl Sampler {
     pub(super) fn new(config: Config, title: Vec<(String, u64, u64)>) -> Result<Sampler, String> {
+        GUARD_CLOCK.get_or_init(Instant::now);
         let room = config.stack + 16 + SLACK;
         // SAFETY: fresh zeroed memory of ours, freed on drop.
         let copy = unsafe { VirtualAlloc(null(), room, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
@@ -413,6 +564,8 @@ impl Sampler {
             skipped: 0,
             quiet_rounds,
             lost: Vec::new(),
+            debugged_rounds: 0,
+            stuck: None,
             risked: 0.0,
             marks_since: None,
             rates_at: Instant::now(),
@@ -424,6 +577,11 @@ impl Sampler {
             written_at: Instant::now(),
             write_failed: false,
             done: false,
+            stall_presented: 0,
+            stall_changed: Instant::now(),
+            window_s: 0.0,
+            stalled: None,
+            stall_listed: false,
         })
     }
 
@@ -440,6 +598,7 @@ impl Sampler {
         if self.me == 0 {
             // SAFETY: a plain query.
             self.me = unsafe { GetCurrentThreadId() };
+            SAMPLER_ID.store(self.me, Relaxed);
             // Exceptions are marked from now on, before the window opens,
             // so its first rounds know which threads are taking them.
             QUIET_ROUNDS.store(self.quiet_rounds, std::sync::atomic::Ordering::Relaxed);
@@ -447,8 +606,18 @@ impl Sampler {
             self.marks_since = Some(Instant::now());
         }
         let now_s = self.clock.elapsed().as_secs_f64();
-        if now_s < self.config.after_s {
-            return true;
+        if self.from_us.is_none() {
+            if self.config.on_stall_s > 0.0 {
+                if !self.stall_due(now_s) {
+                    // Armed: checked again soon, no look meanwhile.
+                    std::thread::sleep(STALL_POLL);
+                    return true;
+                }
+            } else if now_s < self.config.after_s {
+                return true;
+            } else {
+                self.window_s = self.config.after_s;
+            }
         }
         if self.from_us.is_none() {
             self.from_us = Some(self.us());
@@ -460,12 +629,21 @@ impl Sampler {
         if self.listed_at.is_none_or(|at| at.elapsed() >= LIST_EVERY) {
             self.list_threads();
             self.listed_at = Some(Instant::now());
+            if self.stalled.is_some() && !self.stall_listed {
+                // mac: every thread by id before the first look: a look a
+                // thread holds (one in a long host call) ends the window,
+                // and the threads after it are then known by name only here.
+                self.stall_listed = true;
+                let list: Vec<String> = self.threads.iter().map(|t| format!("{} \"{}\"", t.id, t.name)).collect();
+                tracing::warn!("profile stall: threads (looked at in this order): {}", list.join(", "));
+            }
         }
         self.round();
         // A thread lost as Wine loses one after a look met an exception:
         // no more looks, the report says so.
         let over = !self.lost.is_empty()
-            || self.config.for_s > 0.0 && now_s >= self.config.after_s + self.config.for_s;
+            || self.stuck.is_some()
+            || self.config.for_s > 0.0 && now_s >= self.window_s + self.config.for_s;
         if over || self.written_at.elapsed().as_secs_f64() >= self.config.write_s {
             self.write(over);
             self.written_at = Instant::now();
@@ -475,10 +653,87 @@ impl Sampler {
             }
         }
         if over {
+            if self.stalled.is_some() {
+                self.log_stall();
+            }
             self.finish();
             return false;
         }
         true
+    }
+
+    /// mac: `MACBOX_PROFILE_ON_STALL`: whether the window opens now, at
+    /// `now_s`: frames were presented, and none for the time set. Waiting
+    /// threads are then looked at often: where they wait is the point.
+    fn stall_due(&mut self, now_s: f64) -> bool {
+        let presented = crate::queue::presented();
+        if presented != self.stall_presented {
+            self.stall_presented = presented;
+            self.stall_changed = Instant::now();
+            return false;
+        }
+        let quiet = self.stall_changed.elapsed().as_secs_f64();
+        if presented == 0 || quiet < self.config.on_stall_s {
+            return false;
+        }
+        self.window_s = now_s;
+        self.stalled = Some((quiet, presented));
+        self.config.idle_every = 1;
+        self.config.asleep_every = STALL_ASLEEP;
+        tracing::warn!(
+            frame = presented,
+            "profile (MACBOX_PROFILE_ON_STALL): no frame presented for {quiet:.1} s: looking at every thread for {} s, report to {}",
+            self.config.for_s,
+            self.config.file
+        );
+        true
+    }
+
+    /// mac: `MACBOX_PROFILE_ON_STALL`: each thread's commonest stack of the
+    /// stall, to the log as well.
+    fn log_stall(&self) {
+        for t in &self.threads {
+            let Some((stack, n, state)) = t.stacks.iter().max_by_key(|e| e.1) else {
+                continue;
+            };
+            let names: Vec<String> = stack.iter().map(|&at| self.name(at)).collect();
+            tracing::warn!(
+                thread = t.id,
+                name = t.name.as_str(),
+                "profile stall: {state:?} in {n} of {} samples: {}",
+                t.stacks.iter().map(|e| e.1).sum::<u32>() + t.stacks_other,
+                names.join(" <- ")
+            );
+        }
+    }
+
+    /// mac: `MACBOX_PROFILE_ON_STALL`: every thread's stacks of the stall.
+    fn stall_text(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let Some((quiet, frame)) = self.stalled else {
+            return out;
+        };
+        let _ = writeln!(
+            out,
+            "\n== stacks during the stall (MACBOX_PROFILE_ON_STALL: no frame presented for {quiet:.1} s after frame {frame}; \
+             each thread's distinct stacks, innermost first, with samples and state)"
+        );
+        let mut order: Vec<&Watched> = self.threads.iter().filter(|t| !t.stacks.is_empty()).collect();
+        order.sort_by_key(|t| t.id);
+        for t in order {
+            let _ = writeln!(out, "thread {} \"{}\" started at {}", t.id, t.name, self.name(t.start));
+            let mut stacks: Vec<&(Vec<u64>, u32, State)> = t.stacks.iter().collect();
+            stacks.sort_by(|a, b| b.1.cmp(&a.1));
+            for (stack, n, state) in stacks {
+                let names: Vec<String> = stack.iter().map(|&at| self.name(at)).collect();
+                let _ = writeln!(out, "  {n} {state:?}: {}", names.join(" <- "));
+            }
+            if t.stacks_other > 0 {
+                let _ = writeln!(out, "  {} other (no room)", t.stacks_other);
+            }
+        }
+        out
     }
 
     /// Looks at every watched thread that is due.
@@ -500,18 +755,34 @@ impl Sampler {
                 alone: acc.alone.samples,
             });
         }
+        if debugged() {
+            // mac: no looks under a debugger: a thread whose exception
+            // waits for the debugger stands inside Wine's signal handler,
+            // unmarked, and a look there ends it. The time is no one's.
+            self.debugged_rounds += 1;
+            for t in &mut self.threads {
+                t.last_us = 0;
+            }
+            return;
+        }
         let mut pending = std::mem::take(&mut self.pending);
         pending.clear();
         let idle = u64::from(self.config.idle_every.max(1));
+        let asleep_every = u64::from(self.config.asleep_every);
         let depth = self.config.depth.clamp(1, MAX_DEPTH);
         let mut running = 0;
         for i in 0..self.threads.len() {
+            if self.stuck.is_some() {
+                break;
+            }
             let t = &self.threads[i];
             if t.ended.is_some() {
                 continue;
             }
             let waiting = t.waits_in_row >= WAITING_AFTER;
-            if waiting && idle > 1 && !(self.rounds + i as u64).is_multiple_of(idle) {
+            // mac: long in a wait: looked at more seldom still, or not again.
+            let every = due_every(t.waits_in_row, idle, asleep_every);
+            if every == 0 || every > 1 && !(self.rounds + i as u64).is_multiple_of(every) {
                 continue;
             }
             if self.config.risk > 0.0 {
@@ -601,7 +872,7 @@ impl Sampler {
             t.same_rip = if rip == t.last_rip { t.same_rip.saturating_add(1) } else { 0 };
             t.last_rip = rip;
             let is_running = state == State::Running;
-            let fallback = self.period_us * if waiting { idle } else { 1 };
+            let fallback = self.period_us * if waiting { every } else { 1 };
             let exposure = self.exposure_us();
             let t = &mut self.threads[i];
             t.failures = 0;
@@ -647,6 +918,17 @@ impl Sampler {
             };
             self.all.add(&sample);
             self.threads[p.thread].totals.add(&sample);
+            if self.stalled.is_some() {
+                let t = &mut self.threads[p.thread];
+                let stack = &p.frames[..p.depth];
+                if let Some(e) = t.stacks.iter_mut().find(|e| e.0 == stack && e.2 == p.state) {
+                    e.1 += 1;
+                } else if t.stacks.len() < STALL_STACKS {
+                    t.stacks.push((stack.to_vec(), 1, p.state));
+                } else {
+                    t.stacks_other += 1;
+                }
+            }
         }
         self.pending = pending;
     }
@@ -654,7 +936,7 @@ impl Sampler {
     /// Stops thread `i`, takes its registers and a copy of its stack, and
     /// lets it go: the bytes copied, or `None` if it could not be looked at.
     fn look(&mut self, i: usize) -> Option<usize> {
-        let (handle, teb) = (self.threads[i].handle, self.threads[i].teb);
+        let (handle, teb, id) = (self.threads[i].handle, self.threads[i].teb, self.threads[i].id);
         let context = &mut self.context.0;
         context.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
         let (limit, copy) = (self.config.stack, self.copy);
@@ -666,8 +948,19 @@ impl Sampler {
         // end while stopped) and its stack between the stack pointer and
         // the stack's base, which is in use and so committed; nothing here
         // allocates or takes a lock.
-        let (read, low, high, offset, got) = unsafe {
+        let (read, low, high, offset, got, mine) = unsafe {
+            // mac: a debugger may have attached since the round began.
+            if debugged() {
+                return None;
+            }
+            // For the guard: this look, from now. Atomics only.
+            HOLD_HANDLE.store(handle as usize, SeqCst);
+            HOLD_ID.store(id, SeqCst);
+            HOLD_SINCE.store(guard_us(), SeqCst);
             if SuspendThread(handle) == u32::MAX {
+                if HOLD_SINCE.swap(0, SeqCst) == 0 {
+                    self.settle_broken(handle, id, false);
+                }
                 return None;
             }
             let read = GetThreadContext(handle, context) != 0;
@@ -683,9 +976,19 @@ impl Sampler {
                     std::ptr::copy_nonoverlapping(rsp as *const u8, copy.add(offset), got);
                 }
             }
-            ResumeThread(handle);
-            (read, low, high, offset, got)
+            // Whoever takes the look's time resumes the thread: the guard
+            // may have, if this took too long.
+            let mine = HOLD_SINCE.swap(0, SeqCst) != 0;
+            if mine {
+                ResumeThread(handle);
+            }
+            (read, low, high, offset, got, mine)
         };
+        if !mine {
+            // The thread ran again before its stack was copied, maybe.
+            self.settle_broken(handle, id, true);
+            return None;
+        }
         let held = began.elapsed().as_nanos() as u64;
         self.suspensions += 1;
         self.held_ns += held;
@@ -703,6 +1006,22 @@ impl Sampler {
         self.dirty = end;
         (self.low, self.high, self.offset) = (low, high, offset);
         Some(got)
+    }
+
+    /// mac: the guard ended the look at thread `id` and let it go: waits
+    /// for the guard's resume to be over (a moment), undoes this side's
+    /// suspension if it landed only after that resume (`suspended`: it
+    /// did succeed), and notes the look, which ends the profile.
+    fn settle_broken(&mut self, handle: HANDLE, id: u32, suspended: bool) {
+        while BROKEN.load(SeqCst) < 2 {
+            std::thread::yield_now();
+        }
+        if suspended && BROKEN.load(SeqCst) == 3 {
+            // SAFETY: our handle; the thread carries only our suspension.
+            unsafe { ResumeThread(handle) };
+        }
+        BROKEN_SEEN.store(true, SeqCst);
+        self.stuck = Some((id, BROKEN_HELD_US.load(SeqCst) as f64 / 1000.0));
     }
 
     /// The exposure of a look (`EXPOSURE_US`, measured with looks held
@@ -913,6 +1232,8 @@ impl Sampler {
             next_us: now + interval_us(rate, self.config.risk, self.exposure_us()),
             looks: 0,
             totals: Totals::default(),
+            stacks: Vec::new(),
+            stacks_other: 0,
         });
         self.pending.reserve(self.threads.len());
     }
@@ -1089,6 +1410,14 @@ impl Sampler {
             depth: self.config.depth,
             stack_kb: self.config.stack / 1024,
             idle_every: self.config.idle_every,
+            asleep_every: self.config.asleep_every,
+            asleep: self
+                .threads
+                .iter()
+                .filter(|t| t.ended.is_none() && t.waits_in_row >= ASLEEP_AFTER)
+                .count(),
+            debugged_rounds: self.debugged_rounds,
+            stuck: self.stuck.map(|(id, ms)| (id, ms, self.config.hold_ms)),
             frames: self.presented_then - self.presented_from,
             running_rounds: self.running_rounds.to_vec(),
             waits_known: self.waits.len(),
@@ -1125,9 +1454,11 @@ impl Sampler {
             })
             .collect();
         let marks: Vec<Mark> = self.marks.iter().copied().collect();
-        report::render(&header, &self.modules, &self.all, &views, &marks, &|at| {
+        let mut text = report::render(&header, &self.modules, &self.all, &views, &marks, &|at| {
             self.name(at)
-        })
+        });
+        text.push_str(&self.stall_text());
+        text
     }
 
     /// Exception starts of thread `t` since it was first watched.
@@ -1147,6 +1478,7 @@ impl Sampler {
                 t.ended.get_or_insert(STILL_ACTIVE);
             }
         }
+        GUARD_STOP.store(true, Relaxed);
         self.done = true;
     }
 }
@@ -1161,6 +1493,26 @@ impl Drop for Sampler {
         }
         // SAFETY: allocated in `new`, not used again.
         unsafe { VirtualFree(self.copy.cast(), 0, MEM_RELEASE) };
+    }
+}
+
+/// mac: whether a debugger is attached (a byte of the process's block).
+fn debugged() -> bool {
+    // SAFETY: a plain query.
+    unsafe { IsDebuggerPresent() != 0 }
+}
+
+/// mac: every how many rounds a thread with `waits` samples in a row in a
+/// wait is looked at: every round until it is a waiting one, then every
+/// `idle`, and once long in a wait every `asleep` (0: not again).
+fn due_every(waits: u32, idle: u64, asleep: u64) -> u64 {
+    if waits >= ASLEEP_AFTER {
+        // Never more often than a waiting thread.
+        if asleep == 0 { 0 } else { asleep.max(idle) }
+    } else if waits >= WAITING_AFTER {
+        idle
+    } else {
+        1
     }
 }
 
@@ -1395,8 +1747,11 @@ mod tests {
             depth: 8,
             stack: 16 << 10,
             idle_every: 1,
+            asleep_every: 1,
+            hold_ms: 0.0,
             quiet_ms: 20.0,
             risk: 0.02,
+            on_stall_s: 0.0,
         }
     }
 
@@ -2394,5 +2749,130 @@ mod tests {
         let name = s.name(wait + 0x14);
         assert!(name.contains("NtWaitForSingleObject+0x14"), "{name}");
         assert!(name.starts_with("ntdll.dll+0x"), "{name}");
+    }
+
+    /// Threads are looked at every round, every `idle` rounds once
+    /// waiting, and every `asleep` rounds (or not again) once long in a
+    /// wait, never more often than a waiting one.
+    #[test]
+    fn threads_long_in_a_wait_are_looked_at_seldom_or_not_again() {
+        assert_eq!(due_every(0, 16, 1000), 1);
+        assert_eq!(due_every(WAITING_AFTER - 1, 16, 1000), 1);
+        assert_eq!(due_every(WAITING_AFTER, 16, 1000), 16);
+        assert_eq!(due_every(ASLEEP_AFTER - 1, 16, 1000), 16);
+        assert_eq!(due_every(ASLEEP_AFTER, 16, 1000), 1000);
+        assert_eq!(due_every(u32::MAX, 16, 1000), 1000);
+        assert_eq!(due_every(ASLEEP_AFTER, 16, 0), 0);
+        assert_eq!(due_every(ASLEEP_AFTER, 16, 4), 16);
+        assert_eq!(due_every(ASLEEP_AFTER, 1, 1), 1);
+    }
+
+    /// The suspensions thread `handle` carries (it is left as it was).
+    fn suspensions(handle: HANDLE) -> u32 {
+        // SAFETY: a handle of the test's to a thread of the test's.
+        unsafe {
+            let before = SuspendThread(handle);
+            assert_ne!(before, u32::MAX);
+            ResumeThread(handle);
+            before
+        }
+    }
+
+    fn held_look(handle: HANDLE, id: u32) {
+        GUARD_CLOCK.get_or_init(Instant::now);
+        BROKEN.store(0, SeqCst);
+        BROKEN_SEEN.store(false, SeqCst);
+        HOLD_HANDLE.store(handle as usize, SeqCst);
+        HOLD_ID.store(id, SeqCst);
+        HOLD_SINCE.store(guard_us(), SeqCst);
+    }
+
+    /// A look held past the limit: the guard lets the thread go, the
+    /// sampler's side then does not resume it a second time (a second
+    /// resume would undo a suspension of the title's own), and the look
+    /// ends the profile. A look within the limit is left alone.
+    #[test]
+    fn the_guard_lets_a_held_thread_go_exactly_once() {
+        let _test = SamplerTestGuard::enter();
+        let (id, stop, worker) = spinner();
+        // SAFETY: a handle to the test's own thread, closed below.
+        let handle = unsafe { OpenThread(ACCESS, 0, id) };
+        assert!(!handle.is_null());
+        assert_eq!(guard_check(0), None, "no look in progress");
+        held_look(handle, id);
+        // SAFETY: the test's thread; the guard below resumes it.
+        assert_eq!(unsafe { SuspendThread(handle) }, 0);
+        assert_eq!(guard_check(3_600_000_000), None, "within the limit");
+        assert_eq!(suspensions(handle), 1);
+        std::thread::sleep(Duration::from_millis(5));
+        let (thread, held) = guard_check(1000).expect("past the limit");
+        assert_eq!(thread, id);
+        assert!(held >= 5000, "{held}");
+        assert_eq!(BROKEN.load(SeqCst), 2);
+        assert_eq!(suspensions(handle), 0, "the guard resumed it");
+        // The sampler's side of the same look.
+        assert_eq!(HOLD_SINCE.swap(0, SeqCst), 0, "the guard took the look");
+        let mut s = Sampler::new(config("0", "NUL"), Vec::new()).unwrap();
+        s.settle_broken(handle, id, true);
+        assert_eq!(suspensions(handle), 0);
+        assert!(BROKEN_SEEN.load(SeqCst));
+        let (stuck, ms) = s.stuck.expect("the look is noted");
+        assert_eq!(stuck, id);
+        assert!(ms >= 5.0, "{ms}");
+        assert!(s.render(true).contains(&format!("STUCK: a look held thread {id} for")));
+        assert_eq!(guard_check(0), None, "the look is over");
+        stop.store(true, Relaxed);
+        worker.join().unwrap();
+        // SAFETY: opened above.
+        unsafe { CloseHandle(handle) };
+    }
+
+    /// The guard ends a look whose suspension has not landed yet (the call
+    /// itself hangs): its resume finds nothing to undo, so the sampler's
+    /// side undoes the suspension when it lands.
+    #[test]
+    fn a_suspension_that_lands_after_the_guard_is_undone() {
+        let _test = SamplerTestGuard::enter();
+        let (id, stop, worker) = spinner();
+        // SAFETY: a handle to the test's own thread, closed below.
+        let handle = unsafe { OpenThread(ACCESS, 0, id) };
+        assert!(!handle.is_null());
+        held_look(handle, id);
+        assert_eq!(guard_check(0).map(|(thread, _)| thread), Some(id));
+        assert_eq!(BROKEN.load(SeqCst), 3);
+        // The suspension lands now.
+        // SAFETY: the test's thread, resumed by `settle_broken`.
+        assert_eq!(unsafe { SuspendThread(handle) }, 0);
+        assert_eq!(HOLD_SINCE.swap(0, SeqCst), 0);
+        let mut s = Sampler::new(config("0", "NUL"), Vec::new()).unwrap();
+        s.settle_broken(handle, id, true);
+        assert_eq!(suspensions(handle), 0);
+        assert_eq!(s.stuck.map(|(thread, _)| thread), Some(id));
+        stop.store(true, Relaxed);
+        worker.join().unwrap();
+        // SAFETY: opened above.
+        unsafe { CloseHandle(handle) };
+    }
+
+    /// With the guard's thread running beside the sampler, ordinary looks
+    /// (held far under the limit) go on and the profile does not end.
+    #[test]
+    fn the_guard_leaves_ordinary_looks_alone() {
+        let _test = SamplerTestGuard::enter();
+        BROKEN.store(0, SeqCst);
+        BROKEN_SEEN.store(false, SeqCst);
+        GUARD_STOP.store(false, Relaxed);
+        let (id, stop, worker) = spinner();
+        let mut s = Sampler::new(config(&id.to_string(), "NUL"), Vec::new()).unwrap();
+        let watch = std::thread::spawn(|| guard(Duration::from_millis(2000)));
+        run_for(&mut s, Duration::from_millis(1000));
+        GUARD_STOP.store(true, Relaxed);
+        watch.join().unwrap();
+        stop.store(true, Relaxed);
+        worker.join().unwrap();
+        assert_eq!(s.stuck, None, "{}", stats(&s));
+        assert_eq!(BROKEN.load(SeqCst), 0);
+        assert!(s.suspensions > 100, "{}", stats(&s));
+        assert_eq!(s.debugged_rounds, 0);
     }
 }

@@ -1530,6 +1530,21 @@ fn view_at(i: u32, generation: u32) -> Option<ViewPin> {
     all.then_some(pin)
 }
 
+/// mac: `MACBOX_METAL_DUMP_PROGRAM` (`crate::metal_dump`): the view of the
+/// descriptor at title address `handle`, pinned while the result lives.
+#[cfg(windows)]
+pub(crate) fn view_of_descriptor(handle: u64) -> Option<ViewPin> {
+    let mut record = [0u8; 12];
+    if handle == 0 || !crate::host::read_into(handle as *const u8, &mut record) {
+        return None;
+    }
+    let word = |k: usize| u32::from_le_bytes([record[k * 4], record[k * 4 + 1], record[k * 4 + 2], record[k * 4 + 3]]);
+    if word(0) != VIEW_TAG {
+        return None;
+    }
+    view_at(word(1), word(2))
+}
+
 /// Resolves a batch of `(index, generation)` records under at most one shared
 /// [`VIEWS`] lock, dropping any partially-pinned references after releasing it.
 #[cfg(windows)]

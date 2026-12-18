@@ -27,6 +27,43 @@
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
 //!
+//! Mac, after the community fork's optimiser work (`opt::more`): more
+//! of the same kind, each its own bit so that a run can leave one out.
+//!
+//! - [`ALGEBRA`]: more integer identities: chains of constants and of
+//!   shifts joined, bits a shift or a mask drops not made first, a masked
+//!   value compared with a number past its mask, a select on an inverted
+//!   condition.
+//! - [`HOIST`]: a value a loop computes from values made before the loop,
+//!   in a block every way through the loop runs, is computed before it.
+//! - [`TABLES`]: a read of one of the host's own tables (the title-memory
+//!   page table, the view addresses, strides and marks: root views no
+//!   program can write) gives what an earlier read of the same place gave,
+//!   across blocks.
+//! - [`READONLY`]: in a program that writes no buffer (no texture), a
+//!   buffer (texture) read at a place read before gives that read's value.
+//! - [`MARKS`]: a mark in one of the host's own bitmaps that an earlier
+//!   instruction has set under the same condition is not set again.
+//! - [`ALIGN`]: a sum of a value with low bits known clear and a constant
+//!   within them is an `or`, which carries nothing.
+//!
+//! Two more bits are not passes over the module but shorter forms the
+//! lowering takes: [`DAZ_MUL`], [`FENCES`], [`WIDE_MEMORY`] and [`GROUP_SKIP`].
+//! None of the new bits is on unasked ([`DEFAULT`]).
+//!
+//! Past those sixteen bits ([`FORMS`], each named by its own bit of the
+//! mask): [`SYNCS`], a group barrier that orders nothing is left out
+//! ([`sync`]; the second barrier of most hand-overs across the halves of
+//! a console wave64, half the barriers of a program in group lockstep),
+//! and [`HANDLES`], a resource handle used far from where it was made is
+//! made again there ([`handles`]: fewer values alive across loops).
+//!
+//! What a module costs as it is written, with any set of these, is counted
+//! by `stats` (tests: instructions, calls by name, barriers by mode, reads
+//! of the host's tables, values alive at once), which `emit::scan_tests`
+//! writes out for a folder of containers; `check` runs a module before and
+//! after the passes there too.
+//!
 //! Which passes run is `emit::Options::shader_clean`
 //! (`MACBOX_SHADER_CLEAN=1`, `MACBOX_SHADER_CLEAN_PASSES`), part of the
 //! translation and so of the shader cache's key; off by default, and then
@@ -41,10 +78,55 @@
 //! lowering made them). Added: no facts for the entry block (a branch back to
 //! it would otherwise be taken for its only way in).
 
-use std::collections::HashMap;
+use std::collections::HashMap as StdHashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 #[cfg(test)]
 pub(crate) mod check;
+mod handles;
+mod more;
+#[cfg(test)]
+pub(crate) mod stats;
+mod sync;
+
+/// The hash of the passes' own maps (after the community fork's): their
+/// keys are small numbers, and nothing walks a map, so the order of what a
+/// pass does is the order of the module, whatever the hash.
+#[derive(Default)]
+pub(super) struct FxHasher(u64);
+
+const FX: u64 = 0x517c_c1b7_2722_0a95;
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(FX);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(FX);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(FX);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(FX);
+    }
+}
+
+pub(super) type HashMap<K, V> = StdHashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 use super::{
     Attr, Bin, Cast, Const, Func, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -61,10 +143,111 @@ pub const REUSE: u32 = 4;
 pub const FACTS: u32 = 8;
 /// One read for one place within a block, while nothing is stored.
 pub const LOADS: u32 = 16;
-/// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
-/// Every pass.
-pub const ALL: u32 = MODULE;
+/// More integer identities ([`more`]).
+pub const ALGEBRA: u32 = 32;
+/// Loop-invariant values computed before the loop.
+pub const HOIST: u32 = 64;
+/// One read for one place of a host table, across blocks.
+pub const TABLES: u32 = 128;
+/// One read for one place of what the program never writes, across blocks.
+pub const READONLY: u32 = 256;
+/// A mark already set under the same condition is not set again.
+pub const MARKS: u32 = 512;
+/// A sum with an aligned value as an `or`.
+pub const ALIGN: u32 = 1024;
+/// With [`TABLES`] and [`READONLY`]: a read's value is reused at any
+/// distance. Without it only near the read: within [`more::REACH`] blocks
+/// and in the same loop, so that the value (and what is made of it: a
+/// page's view, its start, its handle) is not kept in a register across
+/// long stretches of the program.
+pub const FAR: u32 = 0x2000;
+/// Not a pass: the lowering tests a legacy multiply's operands for zero by
+/// a float compare where the host reads denormals as zeros
+/// (`Lower::legacy_mul`, with `Mac::fast_flush`).
+pub const DAZ_MUL: u32 = 2048;
+/// Not a pass: the lowering leaves the UAV fence out of a barrier of the
+/// program's (`s_barrier`, `s_waitcnt_vscnt`) that no UAV write can come
+/// before or no memory access after (`barriers::uav_fence_sites`).
+pub const FENCES: u32 = 4096;
+/// Not a pass: the lowering reads the dwords of one console load from
+/// title memory four a call (`Lower::wide_memory_dwords`, with
+/// `Mac::wide_loads`). What the host gives for a call that reaches past a
+/// view's end is the host's.
+pub const WIDE_MEMORY: u32 = 0x4000;
+/// Not a pass: `emit::walk` keeps the skips it would leave out as branches
+/// the whole thread group takes (`Options::halves_group_skip`, which asks
+/// for the same).
+pub const GROUP_SKIP: u32 = 0x8000;
+/// Every bit that means something. Also what the host passes when
+/// `MACBOX_SHADER_CLEAN=1` names no passes, which asks for [`DEFAULT`]
+/// (`shader::clean_asked`): a mask that names its passes is taken as it
+/// is, so every bit can be asked for by name and none is on unasked.
+pub const ALL: u32 = 0xFFFF;
+/// What `MACBOX_SHADER_CLEAN=1` alone gives (with [`DEFAULT_FORMS`]), and
+/// what native Metal gets unasked: every pass exact by construction that
+/// game runs measured faster, which is every one but [`HOIST`] (which
+/// keeps values in registers for longer: a first run with every bit on
+/// took three times the compute time on an Apple 7 GPU) and the lossy or
+/// unmeasured ones ([`FAR`], [`WIDE_MEMORY`]). [`GROUP_SKIP`] took 79.9 to
+/// 74.1 ms of GPU a frame; [`ALGEBRA`], [`TABLES`], [`READONLY`],
+/// [`MARKS`], [`ALIGN`], [`DAZ_MUL`] and [`FENCES`], with [`NEAR`], 69.3
+/// to 64.0 ms. `MACBOX_SHADER_CLEAN_PASSES=0x803f` is the earlier set.
+pub const DEFAULT: u32 =
+    DEAD | FOLD | REUSE | FACTS | LOADS | ALGEBRA | TABLES | READONLY | MARKS | ALIGN | DAZ_MUL | FENCES | GROUP_SKIP;
+/// Every pass and shorter form that is exact by construction, read values
+/// reused near their read only: what the tests run.
+pub const EXACT: u32 = DEFAULT | ALGEBRA | HOIST | TABLES | READONLY | MARKS | ALIGN | DAZ_MUL | FENCES;
+
+/// Past the sixteen bits of [`ALL`], each named by its own bit of a mask
+/// ([`FORMS`]): a group barrier that orders nothing is left out ([`sync`]),
+/// and each lockstep branch of the halves (`lower::exchange`,
+/// `Lower::lockstep_stay`) hands its ballots over in group-shared slots of
+/// its own, so that the barrier after its loads is such a one wherever
+/// another barrier comes before the branch is reached again.
+pub const SYNCS: u32 = 0x1_0000;
+/// Each thread keeps its last page-table walks of title memory and takes
+/// a walk of the same 64 KiB page from there (`lower` "page memo"): a
+/// lowering form, read by `Lower::memory_entry`, not a pass.
+pub const PAGE_MEMO: u32 = 0x2_0000;
+/// With [`REUSE`]: a value is reused only near where it was made (the
+/// same loop, within [`more::REACH`] blocks of the walk), as [`TABLES`]'
+/// reads are without [`FAR`]; farther on it is computed again. Fewer
+/// values kept alive across long stretches of code (register pressure),
+/// a few instructions more. Exact either way.
+pub const NEAR: u32 = 0x4_0000;
+/// A resource handle a block far from where it was made uses (in another
+/// loop, or past [`more::REACH`] blocks) is made again there from the same
+/// operands, instead of being kept alive in between ([`handles`]). Fewer
+/// values alive across loops (register pressure), a few calls more.
+/// Exact: handles are pure.
+pub const HANDLES: u32 = 0x8_0000;
+/// With [`HANDLES`]: a heap handle made again also makes its heap index
+/// again there, where the index is made of constants, inputs, constant
+/// buffers and the host's own tables ([`handles`]): neither the handle nor
+/// its index is kept alive in between. Exact: all of those read the same
+/// for the whole dispatch.
+pub const INDICES: u32 = 0x10_0000;
+/// With [`HANDLES`]: a buffer read that gives the same value wherever the
+/// program makes it (the host's own tables; with [`READONLY`], any buffer
+/// of a program that writes none), and the few pure instructions it is made
+/// of, used far from where it was made, such as in a loop, is read again
+/// there instead of being kept alive in between ([`handles`]). Fewer values
+/// alive across loops, a read more each use. Exact: nothing the dispatch
+/// does changes what those reads give.
+pub const RELOADS: u32 = 0x20_0000;
+/// Every bit past [`ALL`] that means something.
+pub const FORMS: u32 = SYNCS | PAGE_MEMO | NEAR | HANDLES | INDICES | RELOADS;
+/// The bits of [`FORMS`] a mask that names no passes ([`ALL`], what the
+/// host passes for `MACBOX_SHADER_CLEAN=1` alone) asks for with
+/// [`DEFAULT`]: those measured exact on the GPU and faster in game runs.
+/// [`NEAR`] keeps [`TABLES`] and [`READONLY`] from holding values across
+/// the program. [`SYNCS`], [`HANDLES`], [`INDICES`] and [`RELOADS`] are
+/// exact (every translated program checked the same, the GPU suite
+/// passing) but stay named only: with warm caches they measured within
+/// run-to-run noise of this set (73.6, 73.5 and 72.8 ms of GPU a frame)
+/// and make first-use translation about a sixth slower. [`PAGE_MEMO`]
+/// measured slower.
+pub const DEFAULT_FORMS: u32 = NEAR;
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -206,19 +389,46 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.assume(passes);
         if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
+                // Before each round: what the last one folded (a shift's
+                // amount) may say more of a value's low bits.
+                if passes & ALIGN != 0 {
+                    self.align();
+                }
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
+                }
+                if passes & HOIST != 0 {
+                    changed |= self.hoist();
                 }
                 if !changed {
                     break;
                 }
             }
+        } else {
+            if passes & ALIGN != 0 {
+                self.align();
+            }
+            if passes & HOIST != 0 {
+                self.hoist();
+            }
+        }
+        if passes & MARKS != 0 {
+            self.marks();
+        }
+        // After every pass that joins equal values, which would join the
+        // copies again.
+        if passes & HANDLES != 0 {
+            self.handles(passes & INDICES != 0, passes & RELOADS != 0);
+        }
+        if passes & SYNCS != 0 {
+            self.syncs();
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -442,6 +652,7 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
+                    _ if self.passes & (ALGEBRA | ALIGN) != 0 => self.algebra(i, changed),
                     _ => None,
                 }
             }
@@ -501,15 +712,29 @@ impl Module {
                 {
                     return Some(x);
                 }
+                if self.passes & (ALGEBRA | ALIGN) != 0 {
+                    return self.compare(i, p, a, b, changed);
+                }
                 None
             }
-            Op::Select(c, mut t, mut f) => {
+            Op::Select(mut c, mut t, mut f) => {
                 if let Some((_, c)) = self.int_k(c) {
                     return Some(if c != 0 { t } else { f });
                 }
                 // Under the same condition an inner select is one of its
                 // operands (two guarded writes of one register in a row).
                 let mut inner = false;
+                // On a condition turned round, the select the other way
+                // round ([`ALGEBRA`]).
+                if self.passes & ALGEBRA != 0
+                    && let V::Inst(x) = c
+                    && let Op::Bin(Bin::Xor, c0, k) = self.insts[x as usize].op
+                    && self.int_k(k) == Some((1, 1))
+                {
+                    c = c0;
+                    std::mem::swap(&mut t, &mut f);
+                    inner = true;
+                }
                 while let V::Inst(x) = t
                     && let Op::Select(c2, t2, _) = self.insts[x as usize].op
                     && c2 == c
@@ -620,7 +845,10 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, args) => match effects[*f as usize] {
+                Effect::Reads if self.reads_the_same(*f, args) => Effect::Pure,
+                e => e,
+            },
         }
     }
 
@@ -641,6 +869,10 @@ impl Module {
                 Key::Bin(*op as u8, a, b)
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
+            // Equal and not equal whichever way round ([`ALGEBRA`]).
+            Op::Cmp(p, a, b) if self.passes & ALGEBRA != 0 && matches!(*p, pred::EQ | pred::NE) && b < a => {
+                Key::Cmp(*p, *b, *a)
+            }
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
@@ -699,22 +931,32 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known: HashMap<Key, V> = HashMap::default();
+        // Mac (without [`FAR`]): where each read in `known` was made, each
+        // block's place in the walk and its innermost loop, to tell a read
+        // near enough to reuse ([`more::REACH`]).
+        let guard = passes & FAR == 0 && self.same != [false; 3];
+        let near = passes & NEAR != 0;
+        let mut home: HashMap<V, usize> = HashMap::default();
+        let (place, loop_of) = if guard || near { self.places(&tree) } else { (Vec::new(), Vec::new()) };
         // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
+        let mut read: HashMap<Key, V> = HashMap::default();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(Vec<Key>, Vec<(Key, V)>, Learned),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
+                Step::Leave(keys, earlier, learned) => {
                     for k in keys {
                         known.remove(&k);
+                    }
+                    for (k, v) in earlier.into_iter().rev() {
+                        known.insert(k, v);
                     }
                     for v in learned.bits {
                         facts.bits.remove(&v);
@@ -726,6 +968,7 @@ impl Module {
                 }
             };
             let mut added = Vec::new();
+            let mut earlier = Vec::new();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             let mut learned = Learned::default();
@@ -745,7 +988,7 @@ impl Module {
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::default();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -801,13 +1044,34 @@ impl Module {
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)
                 {
-                    if let Some(&first) = known.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
+                    let read = near
+                        || guard && matches!(&self.insts[i as usize].op, Op::Call(f, _) if effects[*f as usize] == Effect::Reads);
+                    match known.get(&key) {
+                        // A read made too far back to keep its value until
+                        // here: this one is the place's value from here on.
+                        Some(&first)
+                            if read
+                                && home.get(&first).is_some_and(|&d| {
+                                    loop_of[d] != loop_of[b] || place[b] - place[d] > more::REACH
+                                }) =>
+                        {
+                            earlier.push((key.clone(), first));
+                            known.insert(key, V::Inst(i));
+                            home.insert(V::Inst(i), b);
+                        }
+                        Some(&first) => {
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            continue;
+                        }
+                        None => {
+                            known.insert(key.clone(), V::Inst(i));
+                            added.push(key);
+                            if read {
+                                home.insert(V::Inst(i), b);
+                            }
+                        }
                     }
-                    known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -832,7 +1096,7 @@ impl Module {
                 let c = known_bit(&facts, resolve(&repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
+            steps.push(Step::Leave(added, earlier, learned));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }

@@ -211,6 +211,9 @@ pub(super) struct State {
     /// Reusable per-host-wave slots for group-lockstep branch reductions
     /// (`emit::lockstep`), once made.
     lockstep_slots: Option<V>,
+    /// Mac (`clean::SYNCS`): per lockstep branch, its pointers into the
+    /// branches' slots ([`Lower::lockstep_own_slots`]).
+    lockstep_sites: Vec<Vec<V>>,
 }
 
 impl Lower<'_> {
@@ -452,8 +455,9 @@ impl Lower<'_> {
     /// there as in a block every lane runs: the group's threads all store,
     /// meet and load, or none does; on a cycle they do so each round
     /// ([`Lower::exchange_again`]).
-    fn exchange_together(&mut self, b: usize) -> bool {
+    pub(super) fn exchange_together(&mut self, b: usize) -> bool {
         let (x, kept) = (self.x, self.kept);
+        let group = self.lockstep.map_or(&[][..], |l| &l.decided[..]);
         if self.halves
             && x.mac.exchange
             && x.mac.walk
@@ -466,7 +470,9 @@ impl Lower<'_> {
             && x.mac.exchange
             && x.mac.walk
             && (self.exchange.together)
-                .get_or_insert_with(|| kept.together.get_or_init(|| together::blocks(x)).clone())
+                .get_or_insert_with(|| {
+                    kept.together.get_or_init(|| together::blocks(x, group)).clone()
+                })
                 .blocks[b];
         together || self.exchange_met(b)
     }
@@ -484,12 +490,13 @@ impl Lower<'_> {
         if !(self.halves && x.mac.exchange && x.mac.walk && x.mac.whole_wave) {
             return false;
         }
+        let group = self.lockstep.map_or(&[][..], |l| &l.decided[..]);
         // (`together` keeps the cycles for `exchange_again`.)
         (self.exchange.together)
-            .get_or_insert_with(|| kept.together.get_or_init(|| together::blocks(x)).clone());
+            .get_or_insert_with(|| kept.together.get_or_init(|| together::blocks(x, group)).clone());
         let met = (self.exchange.met).get_or_insert_with(|| {
             kept.met
-                .get_or_init(|| lds_rounds::met_with(x, false))
+                .get_or_init(|| lds_rounds::met_with(x, false, group))
                 .clone()
         });
         met.as_ref().is_some_and(|m| m[b])
@@ -682,6 +689,34 @@ impl Lower<'_> {
         })
     }
 
+    /// Mac (`clean::SYNCS`), when the program is lowered: each lockstep
+    /// branch gets group-shared slots of its own in place of the ones all
+    /// of them share, as far as the bytes left beside the program's LDS and
+    /// the hand-overs' slots go (the first branches first; the rest keep
+    /// the shared ones). With slots of its own a branch's second barrier
+    /// orders nothing wherever another barrier comes before the branch is
+    /// reached again, and `bitcode::opt::sync` leaves it out. Taken last,
+    /// so that no hand-over finds less room than it had without this.
+    pub(super) fn lockstep_own_slots(&mut self) {
+        if self.s.clean & crate::emit::clean::SYNCS == 0 || self.exchange.lockstep_sites.len() < 2 {
+            return;
+        }
+        let Some(threads) = self.s.threads else { return };
+        let host_waves = threads.iter().product::<u32>().div_ceil(32);
+        let arr = self.s.m.array(host_waves, self.s.t.i32);
+        let sites = std::mem::take(&mut self.exchange.lockstep_sites);
+        // The first branch keeps the shared slots.
+        for (n, site) in sites.iter().enumerate().skip(1) {
+            if !self.exchange_takes(host_waves * 4) {
+                break;
+            }
+            let g = self.s.m.global(&format!("lockstep{n}"), arr, 3);
+            for &p in site {
+                self.s.m.rebase(p, g);
+            }
+        }
+    }
+
     /// Reduces a group-lockstep branch (`emit::lockstep`) across every host
     /// wave of the thread group so all threads take `stay` or `exit` together.
     pub(super) fn lockstep_stay(
@@ -783,6 +818,10 @@ impl Lower<'_> {
         self.exchange_barrier(c);
         let idx0 = self.s.m.i32(0);
         let p0 = self.s.m.element(c, slots, idx0);
+        // Mac (`clean::SYNCS`): where this branch points into the slots,
+        // for slots of its own when the program is done
+        // ([`Lower::lockstep_own_slots`]).
+        let mut site = vec![own, p0];
         let mut combined = self.s.m.load(c, p0);
         if lane0_only {
             let one = self.s.m.i32(1);
@@ -791,10 +830,12 @@ impl Lower<'_> {
             for w in 1..host_waves {
                 let idx = self.s.m.i32(w);
                 let p = self.s.m.element(c, slots, idx);
+                site.push(p);
                 let v = self.s.m.load(c, p);
                 combined = self.s.m.bin(c, Bin::Or, combined, v);
             }
         }
+        self.exchange.lockstep_sites.push(site);
         // Finish all loads before the next lockstep branch or loop round stores.
         self.exchange_barrier(c);
         let rhs = self.s.m.i32(cmp_rhs);

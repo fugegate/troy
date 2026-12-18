@@ -142,6 +142,52 @@ pub(crate) fn across() -> bool {
     })
 }
 
+/// Whether, with the halves' approximations on (`MACBOX_HALVES_LOCAL=1`,
+/// `MACBOX_HALVES_SHARED_LDS=1`), a program is first translated without
+/// them, and takes them only where that translation is refused: on unless
+/// `MACBOX_HALVES_EXACT_FIRST=0`. A half-local answer is made where it is
+/// asked for, before the walk and the hand-overs that need the program
+/// without it are tried, so a program they make exact took the
+/// approximation all the same (twelve of the title's compute programs).
+/// Exact programs as the console runs them; only refused ones change
+/// nothing. Off, translations are what they were.
+pub(crate) fn halves_exact_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_HALVES_EXACT_FIRST").ok().as_deref(), true);
+        if !on {
+            tracing::info!(
+                "MACBOX_HALVES_EXACT_FIRST=0: programs in halves take the approximations where they are asked for, also where an exact translation exists"
+            );
+        }
+        on
+    })
+}
+
+/// How wave64 compute programs on a host of 32-lane waves take dual lanes
+/// (`gdk_shader::emit::Options::halves_dual`: one host lane holds two
+/// console lanes, so every read across the halves is exact): 0 never (the
+/// default), 1 where the program has no exact translation otherwise (before
+/// the halves' approximations), 2 wherever the rewrite takes the program
+/// (`MACBOX_HALVES_DUAL`).
+pub(crate) fn halves_dual() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = match std::env::var("MACBOX_HALVES_DUAL").ok().as_deref().map(str::trim) {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        };
+        if level > 0 {
+            tracing::info!(
+                level,
+                "MACBOX_HALVES_DUAL: wave64 compute programs run with two console lanes in each host lane"
+            );
+        }
+        level
+    })
+}
+
 /// Whether a compute group of one console wave that shares LDS across the
 /// rounds of a loop, with lanes that leave the program before it, gets
 /// group barriers where every thread that has not ended meets
@@ -167,8 +213,10 @@ pub(crate) fn lds_rounds() -> bool {
 /// loads a UAV after a UAV store with no group barrier between gets group
 /// barriers where every lane of the group runs together
 /// (`gdk_shader::emit::Options::halves_order`): only with
-/// `MACBOX_HALVES_ORDER=1`. The console wave's lockstep orders such a load
-/// after another lane's store; two 32-lane host waves do not. The programs
+/// `MACBOX_HALVES_ORDER=1` (`tools/macos/run.sh` turns it on: distant
+/// geometry stops popping between frames, fps unchanged). The console
+/// wave's lockstep orders such a load after another lane's store; two
+/// 32-lane host waves do not. The programs
 /// that have it are logged at translation either way ("UAV order across
 /// 32-lane halves").
 pub(crate) fn halves_order() -> bool {
@@ -315,6 +363,34 @@ fn whole_wave_lds_rule() -> &'static Option<Vec<String>> {
             tracing::info!(
                 programs = ?only,
                 "MACBOX_HALVES_WHOLE_WAVE_LDS: the whole-wave walk orders one-wave LDS in these programs only"
+            );
+        }
+        rule
+    })
+}
+
+/// Whether the program `container` may take the halves' approximations
+/// (`MACBOX_HALVES_LOCAL=1`, `MACBOX_HALVES_SHARED_LDS=1`): every program
+/// unless `MACBOX_HALVES_LOCAL_DENY` lists its 16-digit shader hash
+/// (comma-separated). A listed program is translated exactly or refused, as
+/// with both switches off, so that the programs whose approximation changes
+/// the picture can be found one by one.
+pub(crate) fn halves_local_for(container: &[u8]) -> bool {
+    match halves_local_deny_rule() {
+        None => true,
+        Some(deny) => !deny.contains(&blake3::hash(container).to_hex()[..16].to_owned()),
+    }
+}
+
+fn halves_local_deny_rule() -> &'static Option<Vec<String>> {
+    static RULE: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    RULE.get_or_init(|| {
+        let rule = whole_wave_lds(std::env::var("MACBOX_HALVES_LOCAL_DENY").ok().as_deref())
+            .filter(|deny| !deny.is_empty());
+        if let Some(deny) = &rule {
+            tracing::info!(
+                programs = ?deny,
+                "MACBOX_HALVES_LOCAL_DENY: these programs take no half-local reads or shared LDS in halves"
             );
         }
         rule
@@ -738,11 +814,13 @@ fn shader_clean_passes_with_default(on: Option<&str>, passes: Option<&str>, defa
         return 0;
     }
     let all = gdk_shader::emit::clean::ALL;
+    // The passes' sixteen bits and the forms past them, each named by its bit.
+    let named = all | gdk_shader::emit::clean::FORMS;
     let mask = passes.map(str::trim).and_then(|v| match v.strip_prefix("0x") {
         Some(hex) => u32::from_str_radix(hex, 16).ok(),
         None => v.parse().ok(),
     });
-    mask.map_or(all, |m: u32| m & all)
+    mask.map_or(all, |m: u32| m & named)
 }
 
 #[cfg(test)]
@@ -759,6 +837,7 @@ mod shader_clean_tests {
         let all = gdk_shader::emit::clean::ALL;
         assert_eq!(shader_clean_passes(None, None), 0);
         assert_eq!(shader_clean_passes(Some("0"), Some("31")), 0);
+        assert_eq!(shader_clean_passes(Some("1"), Some("0x1001f")), 0x1001f);
         assert_eq!(shader_clean_passes(Some("on"), None), 0);
         assert_eq!(shader_clean_passes(Some(" 1 "), None), all);
         assert_eq!(shader_clean_passes(Some("1"), Some("lots")), all);

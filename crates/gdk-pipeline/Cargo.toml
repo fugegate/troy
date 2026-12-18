@@ -16,5 +16,11 @@ tracing.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
+# `.cargo/config.toml` names a C compiler for this target (libdeflate needs
+# one). BLAKE3 would then build its assembly; it stays the Rust code it has
+# always been here.
+[target.x86_64-pc-windows-gnullvm.dependencies]
+blake3 = { workspace = true, features = ["pure"] }
+
 [lints]
 workspace = true

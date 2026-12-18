@@ -56,7 +56,104 @@ const NAME: &CStr = c"MacBox MetalFX";
 const PROVIDER: u64 = u64::from_le_bytes(*b"MBoxScal");
 
 fn ratio(quality: u32) -> Option<f32> {
-    [1.0, 1.5, 1.7, 2.0, 3.0].get(quality as usize).copied()
+    let own = [1.0, 1.5, 1.7, 2.0, 3.0].get(quality as usize).copied()?;
+    Some(ratio_with(own, gdk_gpu::machine::render_ratio()))
+}
+
+/// The ratio a quality mode is answered with: its own, or a larger one
+/// (`MACBOX_FFX_RENDER_RATIO` / `MACBOX_MACHINE_PROFILE=auto`): a smaller
+/// render size only, never a larger one.
+fn ratio_with(own: f32, wanted: Option<f32>) -> f32 {
+    match wanted {
+        Some(w) if w > own => w,
+        _ => own,
+    }
+}
+
+/// Logs a change of the upscaler's input size from one dispatch to the next
+/// (the title's dynamic resolution at work); the first 64 changes, then
+/// every 1000th.
+fn note_input(input: [u32; 2], output: [u32; 2]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static CHANGES: AtomicU64 = AtomicU64::new(0);
+    let word = u64::from(input[0]) << 32 | u64::from(input[1]);
+    let last = LAST.swap(word, Ordering::Relaxed);
+    if last != 0 && last != word {
+        let n = CHANGES.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 64 || n % 1000 == 0 {
+            tracing::info!(
+                changes = n,
+                from = ?[(last >> 32) as u32, last as u32],
+                to = ?input,
+                ?output,
+                "upscaler input size changed (the title's dynamic resolution)"
+            );
+        }
+    }
+}
+
+/// Logs what the title hands the temporal upscaler, so a soft picture can be
+/// traced to its inputs: the first 24 dispatches' jitter, each change of the
+/// sharpening request (first 16), each history reset (first 64, then every
+/// 100th), and every 4096 dispatches a summary of the jitter seen since (how
+/// many were zero, their range) and the resets so far.
+fn note_dispatch(jitter: [f32; 2], mv_scale: [f32; 2], sharpen: bool, sharpness: f32, reset: bool) {
+    use std::sync::Mutex;
+    struct Seen {
+        n: u64,
+        zero: u64,
+        lo: [f32; 2],
+        hi: [f32; 2],
+        sharp: Option<(bool, u32)>,
+        sharp_changes: u32,
+        resets: u64,
+    }
+    static SEEN: Mutex<Seen> = Mutex::new(Seen { n: 0, zero: 0, lo: [f32::MAX; 2], hi: [f32::MIN; 2], sharp: None, sharp_changes: 0, resets: 0 });
+    let mut s = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    s.n += 1;
+    let n = s.n;
+    if n <= 24 {
+        tracing::info!(n, ?jitter, ?mv_scale, sharpen, sharpness, reset, "MetalFX dispatch inputs from the title");
+    }
+    // A history reset (a camera cut): the first 64, then every 100th, so a
+    // run shows whether the title asks for one at each cut.
+    if reset {
+        s.resets += 1;
+        let r = s.resets;
+        if r <= 64 || r % 100 == 0 {
+            tracing::info!(n, resets = r, "the title reset the upscaler's history (a camera cut)");
+        }
+    }
+    if jitter == [0.0; 2] {
+        s.zero += 1;
+    }
+    for i in 0..2 {
+        s.lo[i] = s.lo[i].min(jitter[i]);
+        s.hi[i] = s.hi[i].max(jitter[i]);
+    }
+    let sharp = Some((sharpen, sharpness.to_bits()));
+    if s.sharp != sharp {
+        s.sharp = sharp;
+        s.sharp_changes += 1;
+        if s.sharp_changes <= 16 {
+            tracing::info!(n, sharpen, sharpness, "the title's upscaler sharpening request");
+        }
+    }
+    if n % 4096 == 0 {
+        tracing::info!(
+            dispatches = n,
+            resets = s.resets,
+            zero_jitter = s.zero,
+            jitter_x = ?[s.lo[0], s.hi[0]],
+            jitter_y = ?[s.lo[1], s.hi[1]],
+            ?mv_scale,
+            "MetalFX jitter over the last 4096 dispatches (all zero: no sub-pixel detail to gather)"
+        );
+        s.zero = 0;
+        s.lo = [f32::MAX; 2];
+        s.hi = [f32::MIN; 2];
+    }
 }
 
 fn halton(mut index: i32, base: i32) -> f32 {
@@ -150,6 +247,7 @@ extern "C" fn ffxQuery(_: *mut *mut c_void, desc: *mut Header) -> u32 {
                 let q = &*desc.cast::<Ratio>();
                 let Some(r) = ratio(q.quality) else { return PARAMETER };
                 if q.out.is_null() { return PARAMETER; }
+                once!(info, quality = q.quality, ratio = r, "the title asked the upscaler ratio of a quality mode");
                 *q.out = r;
             }
             0x1_0003 => {
@@ -158,11 +256,14 @@ extern "C" fn ffxQuery(_: *mut *mut c_void, desc: *mut Header) -> u32 {
                 if q.w.is_null() || q.h.is_null() || q.width == 0 || q.height == 0 { return PARAMETER; }
                 *q.w = (q.width as f32 / r).max(1.0) as u32;
                 *q.h = (q.height as f32 / r).max(1.0) as u32;
+                once!(info, quality = q.quality, display = ?[q.width, q.height], render = ?[*q.w, *q.h], "the title asked the render size of a quality mode");
             }
             0x1_0004 => {
                 let q = &*desc.cast::<Phase>();
                 if q.out.is_null() || q.render == 0 || q.display == 0 { return PARAMETER; }
-                *q.out = jitter_phases(q.render, q.display, mode());
+                let phases = jitter_phases(q.render, q.display, mode());
+                *q.out = phases;
+                once!(info, render = q.render, display = q.display, phases, "the title asked the upscaler's jitter phase count");
             }
             0x1_0005 => {
                 let q = &*desc.cast::<Jitter>();
@@ -170,6 +271,7 @@ extern "C" fn ffxQuery(_: *mut *mut c_void, desc: *mut Header) -> u32 {
                 let (jx, jy) = jitter_offset(q.index, q.phases, mode());
                 *q.x = jx;
                 *q.y = jy;
+                once!(info, index = q.index, phases = q.phases, x = jx, y = jy, "the title asked the upscaler's jitter offset");
             }
             _ => return UNKNOWN_TYPE,
         }
@@ -188,6 +290,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         let mut output = [d.rest[6], d.rest[7]];
         if output == [0; 2] { output = ctx.max_output; }
         if (0..2).any(|i| input[i] > ctx.max_render[i] || output[i] > ctx.max_output[i]) { return PARAMETER; }
+        note_input(input, output);
         let m = mode();
         if m == UpscaleMode::Bilinear {
             if !gdk_gpu::external::spatial_upscale(d.list.cast(), d.resources[0].resource.cast(), d.resources[6].resource.cast(), input, output) {
@@ -199,6 +302,13 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         }
         let reset = (d.rest[12] & 0xff) != 0;
         let sharpen = (d.rest[8] & 0xff) != 0;
+        note_dispatch(
+            [f32::from_bits(d.rest[0]), f32::from_bits(d.rest[1])],
+            [f32::from_bits(d.rest[2]), f32::from_bits(d.rest[3])],
+            sharpen,
+            f32::from_bits(d.rest[9]),
+            reset,
+        );
         let flags = u64::from(ctx.flags & 0xffff)
             | (u64::from(reset) << 16)
             | (u64::from(sharpen) << 17)
@@ -238,7 +348,15 @@ pub(super) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{UpscaleMode, jitter_offset, jitter_phases, mode_for, selected_for};
+    use super::{UpscaleMode, jitter_offset, jitter_phases, mode_for, ratio_with, selected_for};
+
+    #[test]
+    fn a_wanted_ratio_only_lowers_the_render_size() {
+        assert_eq!(ratio_with(1.5, None), 1.5);
+        assert_eq!(ratio_with(1.5, Some(2.0)), 2.0);
+        assert_eq!(ratio_with(3.0, Some(2.0)), 3.0);
+        assert_eq!(ratio_with(1.0, Some(1.5)), 1.5);
+    }
 
     #[test]
     fn metal_spatial_upscaler_defaults_on_for_metal() {

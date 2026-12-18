@@ -69,6 +69,109 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+    /// What a rectangle-list form needs, for a pipeline without an input
+    /// layout or geometry program that the title may draw as a rectangle
+    /// list all the same (D3D12X lets the topology differ from the
+    /// pipeline's type), and that form once made ([`MetalPipeline::rect_geometry`]).
+    rect_source: Option<Arc<RectSource>>,
+    rect_form: Arc<RectForm>,
+}
+
+/// A vertex program's translated DXIL and the containers and targets its
+/// pipeline was made from (fork 9f6283e).
+struct RectSource {
+    vertex_dxil: Vec<u8>,
+    vertex: Vec<u8>,
+    fragment: Option<Vec<u8>>,
+    targets: RenderTargets,
+}
+
+/// The rectangle-list form, made on a thread of its own (see
+/// [`MetalPipeline::rect_geometry`]): once made, whether it was asked for,
+/// and whether its pipeline was dropped and the form's handle let go.
+#[derive(Default)]
+struct RectForm {
+    made: std::sync::OnceLock<Option<(Handle, GeometrySizes)>>,
+    started: std::sync::atomic::AtomicBool,
+    dropped: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicBool,
+}
+
+impl RectForm {
+    /// Lets the form's pipeline go, once, if it was made and its owner dropped.
+    fn release_if_dropped(&self) {
+        if self.dropped.load(Ordering::SeqCst)
+            && let Some(Some((h, _))) = self.made.get()
+            && !self.released.swap(true, Ordering::SeqCst)
+        {
+            crate::metal::memory::bury(*h);
+        }
+    }
+}
+
+/// Makes the rectangle-list form of a vertex pipeline: the rectangle
+/// geometry program after its vertex program, through geometry emulation.
+fn make_rect_form(src: &RectSource) -> Option<(Handle, GeometrySizes)> {
+    let m = crate::metal::metal()?;
+    let gs = match gdk_shader::emit::rectangle_gs(&src.vertex_dxil) {
+        Ok(gs) => gs,
+        Err(e) => {
+            tracing::warn!(error = %e, "metal: no rectangle geometry shader for a pipeline drawn as a rectangle list");
+            return None;
+        }
+    };
+    let first = Program::Geometry { vertex: &src.vertex, geometry: &gs };
+    match m.render_pipeline(first, src.fragment.as_deref(), &src.targets, &[]) {
+        Ok(p) => {
+            MADE[3].fetch_add(1, Ordering::Relaxed);
+            Some((p.handle, p.threads))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "metal: rectangle-list form of a pipeline refused");
+            None
+        }
+    }
+}
+
+impl MetalPipeline {
+    /// The render pipeline and draw sizes to draw this pipeline as a
+    /// rectangle list: its own if it has a geometry program, else a form
+    /// with the rectangle geometry program (the same program `new` gives
+    /// rectangle-list pipelines), made at the first such draw. `None` if
+    /// there is none or it is not made yet (the draw is dropped, as for any
+    /// pipeline not ready). The recorder (`list::metal`, `geometry_draw` and
+    /// the pipeline it sets) asks for it.
+    ///
+    /// The form is made on a thread of its own: the first draw that asks
+    /// waits for it only as long as a first use waits for any graphics
+    /// pipeline (`make::first_use_budget`), so a conversion and Metal build
+    /// never hold the recording thread longer than that.
+    pub(crate) fn rect_geometry(&self) -> Option<(Handle, GeometrySizes)> {
+        if let Some(sizes) = self.geometry {
+            return Some((self.handle, sizes));
+        }
+        let src = self.rect_source.as_ref()?;
+        let form = &self.rect_form;
+        if let Some(made) = form.made.get() {
+            return *made;
+        }
+        if !form.started.swap(true, Ordering::Relaxed) {
+            let (thread_src, thread_form) = (src.clone(), form.clone());
+            let spawned = std::thread::Builder::new().name("gdk-rect-form".into()).spawn(move || {
+                let _ = thread_form.made.set(make_rect_form(&thread_src));
+                thread_form.release_if_dropped();
+            });
+            if spawned.is_err() {
+                let _ = form.made.set(make_rect_form(src));
+            }
+            let budget = super::make::first_use_budget();
+            let started = std::time::Instant::now();
+            while form.made.get().is_none() && started.elapsed() < budget {
+                std::thread::sleep(std::time::Duration::from_micros(500));
+            }
+        }
+        form.made.get().copied().flatten()
+    }
 }
 
 /// An input layout as the bridge takes it, its slots, and per-vertex
@@ -130,6 +233,10 @@ impl Drop for MetalPipeline {
                 crate::metal::memory::bury(h);
             }
         }
+        // The form's thread may still be making it: whichever of the two
+        // sees it made after the pipeline is dropped lets it go.
+        self.rect_form.dropped.store(true, Ordering::SeqCst);
+        self.rect_form.release_if_dropped();
     }
 }
 
@@ -329,20 +436,65 @@ impl MetalPipeline {
             let s = layout.root.for_stage(v).samplers;
             if s.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&s).unwrap_or(0) }
         };
-        let container = |shader: &gdk_shader::emit::HostShader, v: Visibility| {
-            with_root_signature(&shader.dxil, &layout.root.for_stage(v).serialize())
+        // mac, title-specific (`MACBOX_SHADER_REPLACE`): a stage's compiled
+        // replacement in place of its translation's code. A pipeline that
+        // cannot be made with one is made again from the translations.
+        let replaced: Vec<Option<Arc<Vec<u8>>>> = stages
+            .iter()
+            .zip(&host)
+            .map(|((s, _), (h, _))| crate::shader_replace::code(&s.hash, s.stage, &h.dxil))
+            .collect();
+        let withdraw = |why: &str| {
+            let mut any = false;
+            for ((s, _), _) in stages.iter().zip(&replaced).filter(|(_, r)| r.is_some()) {
+                any |= crate::shader_replace::withdraw(&s.hash, s.stage, why);
+            }
+            any
+        };
+        let container = |i: usize| {
+            let (shader, v) = host[i];
+            let code = replaced[i].as_ref().map_or(&shader.dxil, |code| &**code);
+            with_root_signature(code, &layout.root.for_stage(v).serialize())
+        };
+        // mac (`MACBOX_SHADER_BACKEND=msl`): a compute program's MSL source,
+        // with its root arguments' offsets, for the bridge to compile in
+        // place of its DXIL; the DXIL way for any other, and for one whose
+        // MSL pipeline Metal will not make.
+        let msl_root = layout.root.for_stage(Visibility::All);
+        let msl_way = |c: Vec<u8>| -> (Vec<u8>, bool) {
+            match compute.filter(|cs| crate::msl_backend::allowed(&cs.hash)) {
+                Some(_) => match gdk_shader::emit::msl::with_prelude(&c, &msl_root) {
+                    Some(m) => (m, true),
+                    None => (c, false),
+                },
+                None => (gdk_shader::emit::msl::without_source(&c), false),
+            }
         };
         if compute.is_some() {
-            let c = match container(host[0].0, Visibility::All) {
+            let c = match container(0).map(msl_way) {
+                Ok((c, true)) => match m.compute_pipeline_checked(&c, bounds_checked(&stages[0].0.hash)) {
+                    Ok(_) => Ok(c),
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "metal: MSL pipeline refused; the DXIL way instead");
+                        Ok(gdk_shader::emit::msl::without_source(&c))
+                    }
+                },
+                Ok((c, false)) => Ok(c),
+                Err(e) => Err(e),
+            };
+            let c = match c {
                 Ok(c) => c,
+                Err(_) if withdraw("its container would not take the root signature") => return Self::new(shaders, g),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: a translated container would not take its root signature");
                     return refuse(2, "container", shaders);
                 }
             };
             let compute_samplers = vec![stage_samplers(Visibility::All)];
-            return match m.compute_pipeline(&c) {
-                Ok(p) => Some(count_made(0, MetalPipeline {
+            return match m.compute_pipeline_checked(&c, bounds_checked(&stages[0].0.hash)) {
+                Ok(p) => {
+                    note_stats_key(&stages[0].0.hash, &c, p.threads);
+                    Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
                     handle: p.handle,
@@ -355,7 +507,11 @@ impl MetalPipeline {
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
-                })),
+                    rect_source: None,
+                    rect_form: Arc::default(),
+                }))
+                }
+                Err(e) if withdraw(&format!("Metal would not make its compute pipeline ({e})")) => Self::new(shaders, g),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
                     refuse(2, "compute pipeline", shaders)
@@ -395,8 +551,11 @@ impl MetalPipeline {
             Ok(t) => t,
             Err(why) => return refuse(2, why, shaders),
         };
-        let containers: Option<Vec<Vec<u8>>> = host.iter().map(|&(s, v)| container(s, v).ok()).collect();
+        let containers: Option<Vec<Vec<u8>>> = (0..host.len()).map(|i| container(i).ok()).collect();
         let Some(containers) = containers else {
+            if withdraw("its container would not take the root signature") {
+                return Self::new(shaders, Some(g));
+            }
             return refuse(2, "container", shaders);
         };
         let is_mesh = stages[0].1 == Visibility::Mesh;
@@ -408,11 +567,29 @@ impl MetalPipeline {
         };
         let pipeline = match m.render_pipeline(first, fragment, &targets, &inputs) {
             Ok(p) => p,
+            Err(e) if withdraw(&format!("Metal would not make its render pipeline ({e})")) => {
+                return Self::new(shaders, Some(g));
+            }
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "metal: render pipeline refused");
                 return refuse(2, "render pipeline", shaders);
             }
         };
+        // A vertex pipeline without an input layout: kept able to become a
+        // rectangle list's (as `geometry` above would have made it), unless
+        // its pixel shader reads non-provoking vertex values.
+        let rect_source = (!is_mesh
+            && inputs.is_empty()
+            && geometry.is_none()
+            && !host.get(1).is_some_and(|(ps, _)| gdk_shader::emit::needs_vertex_deltas(&ps.dxil)))
+        .then(|| {
+            Arc::new(RectSource {
+                vertex_dxil: host[0].0.dxil.clone(),
+                vertex: containers[0].clone(),
+                fragment: containers.get(1).cloned(),
+                targets,
+            })
+        });
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
@@ -428,7 +605,84 @@ impl MetalPipeline {
             vertex_slots,
             rect_inputs,
             static_samplers,
+            rect_source,
+            rect_form: Arc::default(),
         }))
+    }
+}
+
+/// What tells this pipeline's Metal pipeline apart from others: its
+/// shaders, and of the graphics state only what [`MetalPipeline::new`]
+/// hands the bridge's pipeline (targets, blending, sample count,
+/// alpha-to-coverage, topology class, vertex fetch, and whether a rectangle
+/// geometry program is added). Depth and stencil (a state object of their
+/// own) and the rasterizer state (set with each draw) are left out, so
+/// pipelines that differ only there are one Metal pipeline: the ahead-of-
+/// time pass compiles one of them, and the run finds the others in the
+/// binary archives. `None` when the state is one Metal refuses.
+pub(crate) fn metal_key(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<[u8; 32]> {
+    let mut h = blake3::Hasher::new();
+    for s in shaders {
+        h.update(s.stage.as_bytes());
+        h.update(&s.full_hash);
+    }
+    if let Some(g) = g {
+        let (targets, _, _, _) = graphics(g).ok()?;
+        let (inputs, _, _) = vertex_inputs(&g.inputs)?;
+        let rect = inputs.is_empty() && g.topology.0 == RECTANGLES;
+        h.update(format!("{targets:?} {inputs:?} {rect}").as_bytes());
+    }
+    Some(*h.finalize().as_bytes())
+}
+
+/// mac, title-specific (`MACBOX_METAL_BOUNDS_SHADERS`, upstream #106):
+/// compute shaders, by the first 16 hex digits of their container's BLAKE3
+/// (`*`: all), that keep the shader converter's bounds checks, which
+/// `MACBOX_METAL_FAST_IR` drops for speed. For programs that read a buffer
+/// past its end and need the zeros D3D12 gives there (a probe record read at
+/// the index meaning "no probe" floods night scenes with garbage light).
+/// `tools/macos/run.sh` sets the list for the title; unset, none.
+fn bounds_checked(hash: &str) -> bool {
+    static LIST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    listed(LIST.get_or_init(|| std::env::var("MACBOX_METAL_BOUNDS_SHADERS").unwrap_or_default()), hash)
+}
+
+/// Whether `list` (hashes separated by commas or spaces, `*` for all)
+/// names `hash`.
+fn listed(list: &str, hash: &str) -> bool {
+    list.split(|c: char| c == ',' || c.is_whitespace())
+        .any(|h| h == "*" || (!h.is_empty() && h.eq_ignore_ascii_case(hash)))
+}
+
+/// The name the bridge's profiler gives a compute pipeline made from
+/// `container` in its `gpu_hot/frame` lines (`metal-bridge.sh`,
+/// `gprof_note_cpipe`): the low 32 bits of an FNV-1a hash of the container's
+/// first 4096 bytes, xored with its length times the FNV prime.
+fn stats_key(container: &[u8]) -> u32 {
+    const PRIME: u64 = 1_099_511_628_211;
+    let mut h: u64 = 14_695_981_039_346_656_037;
+    for &b in container.iter().take(4096) {
+        h = (h ^ u64::from(b)).wrapping_mul(PRIME);
+    }
+    (h ^ (container.len() as u64).wrapping_mul(PRIME)) as u32
+}
+
+/// With `MACBOX_METAL_STATS` at 2 or more: which title program each name
+/// in the profiler's `gpu_hot/frame` compute list is, said once per
+/// pipeline made.
+fn note_stats_key(hash: &str, container: &[u8], threads: [u64; 3]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var("MACBOX_METAL_STATS").ok().and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|v| v >= 2)
+    });
+    if on {
+        tracing::info!(
+            hash,
+            key = format_args!("{:08x}", stats_key(container)),
+            ?threads,
+            bytes = container.len(),
+            "metal: compute program's name in gpu_hot/frame"
+        );
     }
 }
 
@@ -441,6 +695,34 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_profilers_name_of_a_compute_pipeline_is_the_bridges_hash() {
+        // FNV-1a of nothing, xored with a length of 0.
+        assert_eq!(stats_key(&[]), 14_695_981_039_346_656_037u64 as u32);
+        // One byte: ((offset ^ b) * prime) ^ (1 * prime).
+        let prime = 1_099_511_628_211u64;
+        let one = ((14_695_981_039_346_656_037u64 ^ 0x44).wrapping_mul(prime) ^ prime) as u32;
+        assert_eq!(stats_key(&[0x44]), one);
+        // Only the first 4096 bytes and the length count.
+        let mut long = vec![7u8; 5000];
+        let a = stats_key(&long);
+        long[4999] = 9;
+        assert_eq!(stats_key(&long), a);
+        long[4095] = 9;
+        assert_ne!(stats_key(&long), a);
+        assert_ne!(stats_key(&long[..4999]), stats_key(&long));
+    }
+
+    #[test]
+    fn bounds_shader_lists_name_hashes_or_everything() {
+        assert!(!listed("", "0123456789abcdef"));
+        assert!(!listed(" , ", ""));
+        assert!(listed("fedcba9876543210, 0123456789ABCDEF", "0123456789abcdef"));
+        assert!(listed("fedcba9876543210 0123456789abcdef", "0123456789abcdef"));
+        assert!(!listed("fedcba9876543210", "0123456789abcdef"));
+        assert!(listed("*", "0123456789abcdef"));
+    }
 
     #[test]
     fn d3d12_render_state_values_become_metals() {
@@ -475,6 +757,31 @@ mod tests {
         assert_eq!((r.cull, r.winding, r.clip), (0, 1, 0));
         // D3D12's default blend: one, zero, add, every channel.
         assert_eq!(t.blend[0], blend_word(false, [1, 0, 0], [1, 0, 0], 15));
+    }
+
+    /// Pipelines that differ only in depth, stencil or rasterizer state are
+    /// one Metal pipeline; another target format or blend is another.
+    #[test]
+    fn metal_keys_leave_out_what_draws_set() {
+        let shaders = [Shader::for_test_hash("vertex", [1; 32]), Shader::for_test_hash("pixel", [2; 32])];
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28);
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let base = metal_key(&shaders, Some(&g)).unwrap();
+        g.rasterizer.CullMode = D3D12_CULL_MODE_FRONT;
+        g.rasterizer.DepthBias = 7;
+        g.depth.DepthEnable = true.into();
+        g.depth.StencilEnable = true.into();
+        assert_eq!(metal_key(&shaders, Some(&g)), Some(base));
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        assert_ne!(metal_key(&shaders, Some(&g)), Some(base));
+        g.blend.RenderTarget[0].BlendEnable = false.into();
+        g.targets.RTFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(10);
+        assert_ne!(metal_key(&shaders, Some(&g)), Some(base));
+        let other = [Shader::for_test_hash("vertex", [1; 32]), Shader::for_test_hash("pixel", [3; 32])];
+        assert_ne!(metal_key(&other, Some(&g)), metal_key(&shaders, Some(&g)));
+        assert!(metal_key(&[Shader::for_test_hash("compute", [4; 32])], None).is_some());
     }
 
     #[test]

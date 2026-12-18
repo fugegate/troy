@@ -306,8 +306,13 @@ mod image_store_tests;
 mod lds_order_tests;
 #[cfg(test)]
 mod lds_rounds_tests;
+#[cfg(test)]
+mod group_skip_tests;
 mod lockstep;
 mod lower;
+/// mac (`MACBOX_METAL_RT_NATIVE=1`): ray queries in place of the listed BVH walks.
+#[path = "sites_rt/rt_sites.rs"]
+pub mod sites_rt;
 #[cfg(test)]
 mod clean_tests;
 #[cfg(test)]
@@ -323,12 +328,20 @@ mod rect;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use rect::{rectangle_gs, right_angle};
+/// What the lane-slot switch (`MACBOX_LANE_SLOTS`) adds to the shader cache's key.
+pub use lower::lane_slots::{cache_salt as lane_slots_salt, enabled as lane_slots_enabled};
+/// What `MACBOX_PAGE_MEMO=1` adds to the shader cache's key.
+pub use lower::page_memo::cache_salt as page_memo_salt;
 #[cfg(all(test, windows))]
 mod memory_tests;
 #[cfg(test)]
 mod mesh_probe_tests;
 mod mesh_size;
 mod sampler;
+#[cfg(test)]
+mod scan_tests;
+#[cfg(test)]
+mod msl_tests;
 #[cfg(all(test, windows))]
 mod semantics_tests;
 mod shader;
@@ -358,6 +371,12 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
+/// Mac: the native MSL backend's host side (`Options::msl`): a translated
+/// compute container's `MSL0` part, the root-argument offsets its source
+/// reads, and the container for the DXIL way.
+pub mod msl {
+    pub use super::bitcode::msl::{ENTRY, prelude, source_of, with_prelude, without_source};
+}
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
@@ -908,6 +927,14 @@ pub struct Options {
     /// before it came (`MACBOX_HALVES_WHOLE_WAVE_LDS` lists the programs
     /// that keep it; mac, `internal notes`). The shader cache keys on it.
     pub halves_whole_wave_no_lds: bool,
+    /// With [`Options::halves_walk`]: a skip the walk would leave out is
+    /// kept as a branch the whole thread group takes together: round the
+    /// region when no thread of the group is in the EXEC it tests, else
+    /// into it with every thread, as the walk has them (`walk`, "Group
+    /// skips"). The same program for every lane where the walked one is
+    /// exact; a group with no lane inside no longer walks the region. Mac
+    /// (`MACBOX_HALVES_GROUP_SKIP=1`); the shader cache keys on it.
+    pub halves_group_skip: bool,
     /// A vector buffer load (`buffer_load_dword*`) through a descriptor the
     /// program builds around its own constant table (`s_getpc_b64`) reads
     /// the table's dwords, 0 past its byte count (`lower::code_table`; from
@@ -983,6 +1010,14 @@ pub struct Options {
     /// (upstream, `fork/gdk-shader-speed.patch`: the fused pair
     /// exchange). The shader cache keys on it. Mac.
     pub halves_fast_first: bool,
+    /// Mac: a wave64 compute program runs as a wave32 program whose lanes
+    /// each hold two console lanes (`gfx10::dual`), where it can: every
+    /// read across the 32-lane halves is then a read within one host wave,
+    /// exact, with no group-shared hand-over or group barrier, and LDS one
+    /// console wave shares is ordered as the console ordered it. A program
+    /// the rewrite cannot take, or whose rewritten form does not translate,
+    /// is translated as before. The shader cache keys on it.
+    pub halves_dual: bool,
     /// The console's flush of 32-bit denormals (`Lower::ftz`, five
     /// instructions) is left out where the value cannot be one
     /// (`lower::fast_math`, "Values known flushed"): the result of a
@@ -1021,6 +1056,11 @@ pub struct Options {
     /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
     /// out. The shader cache keys on it.
     pub read_marks_verify: bool,
+    /// Mac (`MACBOX_SHADER_BACKEND=msl`): compute programs also carry
+    /// Metal Shading Language source (an `MSL0` part, `bitcode::msl`) the
+    /// Metal bridge compiles in place of the DXIL. The shader cache keys on
+    /// it.
+    pub msl: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1039,8 +1079,80 @@ pub mod clean {
     /// Within a block, a read of a place read before gives that read's
     /// value while nothing is stored between.
     pub const LOADS: u32 = super::bitcode::opt::LOADS;
-    /// Every pass.
+    /// Mac (`bitcode::opt::more`, after the community fork's optimiser
+    /// work), each exact: more integer identities (chains of constants and
+    /// shifts, bits a shift or mask drops, a masked value's range).
+    pub const ALGEBRA: u32 = super::bitcode::opt::ALGEBRA;
+    /// A value a loop makes of values from before it, in a block every
+    /// round runs, is made before the loop.
+    pub const HOIST: u32 = super::bitcode::opt::HOIST;
+    /// A read of a host table (the title-memory page table, the view
+    /// addresses, strides and marks) gives what an earlier read of the
+    /// same place gave, across blocks: accesses to one page of title
+    /// memory share its lookup.
+    pub const TABLES: u32 = super::bitcode::opt::TABLES;
+    /// In a program that writes no buffer (no texture), a buffer (texture)
+    /// read gives what an earlier read of the same place gave, across blocks.
+    pub const READONLY: u32 = super::bitcode::opt::READONLY;
+    /// A mark in a host bitmap already set under the same condition is not
+    /// set again (a title-memory miss on a page looked up before).
+    pub const MARKS: u32 = super::bitcode::opt::MARKS;
+    /// A sum of a value with low bits known clear and a constant within
+    /// them is an `or`.
+    pub const ALIGN: u32 = super::bitcode::opt::ALIGN;
+    /// Not a pass, the lowering's (with `Options::fast_flush`): a legacy
+    /// multiply tests its operands for zero by a float compare on a host
+    /// that reads denormals as zeros.
+    pub const DAZ_MUL: u32 = super::bitcode::opt::DAZ_MUL;
+    /// Not a pass, the lowering's: a barrier of the program's that no UAV
+    /// write can come before, or no memory access after, fences no UAVs.
+    pub const FENCES: u32 = super::bitcode::opt::FENCES;
+    /// With [`TABLES`] and [`READONLY`]: a read's value is reused at any
+    /// distance; without it only within a few blocks and the same loop.
+    pub const FAR: u32 = super::bitcode::opt::FAR;
+    /// Not a pass, the lowering's (with `Options::wide_loads`): the dwords
+    /// of one console load from title memory are read four a call. What a
+    /// call reaching past a view's end gives is the host's; the per-dword
+    /// form reads 0 there.
+    pub const WIDE_MEMORY: u32 = super::bitcode::opt::WIDE_MEMORY;
+    /// Not a pass: what `Options::halves_group_skip` asks for, by the mask
+    /// the host already passes and keys its cache on.
+    pub const GROUP_SKIP: u32 = super::bitcode::opt::GROUP_SKIP;
+    /// Past [`ALL`]'s sixteen bits, named by its own bit: a group barrier
+    /// that orders nothing is left out (the second barrier of a hand-over
+    /// across the halves, where the next store to its slots lies behind
+    /// another barrier), and each lockstep branch has slots of its own.
+    /// Exact: every read sees the writes it saw.
+    pub const SYNCS: u32 = super::bitcode::opt::SYNCS;
+    /// Each thread reuses its last page-table walk of the same 64 KiB page
+    /// (`MACBOX_PAGE_MEMO`): a lowering form.
+    pub const PAGE_MEMO: u32 = super::bitcode::opt::PAGE_MEMO;
+    /// With `REUSE`: values reused only near where they were made.
+    pub const NEAR: u32 = super::bitcode::opt::NEAR;
+    /// A resource handle used far from where it was made is made again
+    /// there (fewer values alive across loops). Exact: handles are pure.
+    pub const HANDLES: u32 = super::bitcode::opt::HANDLES;
+    /// With `HANDLES`: the heap index made again too, where it is made of
+    /// constants, inputs, constant buffers and the host's tables.
+    pub const INDICES: u32 = super::bitcode::opt::INDICES;
+    /// With `HANDLES`: a buffer read that gives the same value anywhere in
+    /// the program (the host's tables; read-only buffers) used far from
+    /// where it was made is read again there.
+    pub const RELOADS: u32 = super::bitcode::opt::RELOADS;
+    /// Every bit past [`ALL`] that means something. A host that lets a
+    /// mask name them keeps `mask & (ALL | FORMS)`.
+    pub const FORMS: u32 = super::bitcode::opt::FORMS;
+    /// Every bit. As the whole mask (what the host passes when
+    /// `MACBOX_SHADER_CLEAN=1` names no passes) it asks for [`DEFAULT`];
+    /// any other mask is taken as it is.
     pub const ALL: u32 = super::bitcode::opt::ALL;
+    /// What `MACBOX_SHADER_CLEAN=1` alone gives, with [`DEFAULT_FORMS`]:
+    /// every exact pass game runs measured faster.
+    pub const DEFAULT: u32 = super::bitcode::opt::DEFAULT;
+    /// The bits past [`ALL`] that go with [`DEFAULT`].
+    pub const DEFAULT_FORMS: u32 = super::bitcode::opt::DEFAULT_FORMS;
+    /// Every pass and shorter form that is exact by construction.
+    pub const EXACT: u32 = super::bitcode::opt::EXACT;
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1175,6 +1287,14 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    // mac (`MACBOX_METAL_RT_NATIVE=1`, `sites_rt`): the listed walks as ray
+    // queries, where the edited program still structures.
+    if let Some(q) = sites_rt::substituted(container, &p)
+        && let Ok(qst) = structure::structure(&q)
+    {
+        p = q;
+        st = Ok(qst);
+    }
     if thread_counts && native.stage == HwStage::Cs {
         p.thread_counts = true;
         st = structure::structure(&p);
@@ -1227,6 +1347,51 @@ fn pixel_input_reads(dxil: &[u8]) -> Result<lower::KeptOutputs, ShaderError> {
     Ok(reads)
 }
 
+/// A translated compute program's thread-group size, as its `PSV0` declares
+/// it (a program of dual lanes declares half the console's, flat).
+pub fn host_threads(dxil: &[u8]) -> Option<[u32; 3]> {
+    let c = Container::parse(dxil).ok()?;
+    let p = c.part(FourCC::PSV0)?.data;
+    let at = |k: usize| p.get(40 + 4 * k..44 + 4 * k).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+    Some([at(0)?, at(1)?, at(2)?])
+}
+
+/// Mac ([`Options::halves_dual`]): `container`'s wave64 compute program
+/// rewritten to dual lanes (`gfx10::dual`) and translated, or why not.
+pub(crate) fn translate_dual(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
+    let refused = |what| ShaderError::Unsupported { offset: 0, what };
+    let c = Container::parse(container)?;
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))
+        .ok_or(refused("no program"))?;
+    let native = crate::gfx10::dual::rewrite(&native).map_err(refused)?;
+    let (p, st) = crate::range::build(&native.code, native.wave64, native.vgprs)?;
+    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, &native)?;
+    let st = st?;
+    emit_pruned(
+        &EmitInput {
+            c: &c,
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+        },
+        Options {
+            halves_local: false,
+            halves_shared_lds: false,
+            ..options
+        },
+        None,
+    )
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container, without write marks.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -1235,6 +1400,14 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
+    // Mac: dual lanes first, where the program can take them.
+    if options.halves_dual && options.host_wave32 && !options.thread_counts {
+        match translate_dual(container, options) {
+            Ok(made) => return Ok(made),
+            Err(e) if std::env::var_os("MACBOX_DBG_DUAL").is_some() => eprintln!("DUAL {e}"),
+            Err(_) => {}
+        }
+    }
     let prep = prepare_for(container, options.thread_counts)?;
     emit_pruned(
         &EmitInput {
@@ -1436,6 +1609,7 @@ fn emit_pruned(
     // Mac (`Options::shader_clean`): the modules made from here on get the
     // clean-up passes.
     let _clean = shader::CleanScope::new(options.shader_clean);
+    let _msl = bitcode::msl::Scope::new(options.msl);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {

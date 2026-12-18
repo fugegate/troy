@@ -21,13 +21,33 @@
 //! thread may hold. The copy is walked afterwards by each image's unwind
 //! data, every read checked to stay inside the copy (`walk`, from
 //! hyphennn f85101b). A thread found waiting in its last four samples is
-//! looked at only every `MACBOX_PROFILE_IDLE` rounds (16); each sample
-//! stands for the time since that thread's previous one.
+//! looked at only every `MACBOX_PROFILE_IDLE` rounds (16), and one found
+//! waiting in its last 64 only every `MACBOX_PROFILE_ASLEEP` rounds (1000:
+//! once a second; 0: never again); each sample stands for the time since
+//! that thread's previous one.
+//!
+//! Three guards keep a look from harming the title. A look that holds a
+//! thread longer than `MACBOX_PROFILE_HOLD_MS` (100; 0: no guard) is ended
+//! by a second thread, which lets the held thread go, and the sampler
+//! stops: `GetThreadContext` waits for the stopped thread's registers
+//! with no time limit, and one look in a run waited 48 s that way,
+//! stalling the title's loading. No thread is looked at while a debugger
+//! is attached: a thread whose exception waits for the debugger stands
+//! inside Wine's signal handler, where a look ends it, and the handlers
+//! here cannot mark it (they run only once the debugger lets it go). And
+//! threads in a wait are touched as seldom as said above.
 //!
 //! The report (`report`) is written every `MACBOX_PROFILE_WRITE` seconds
 //! (10), through a temporary file, so a run that is killed keeps what it
 //! had, and at exit. `MACBOX_PROFILE_AFTER` and `MACBOX_PROFILE_FOR`
-//! (seconds) set the window. Off unless `MACBOX_PROFILE` names a file:
+//! (seconds) set the window. mac: `MACBOX_PROFILE_ON_STALL=<s>` sets it
+//! another way, for hangs: no look at all until frames were presented and
+//! then none for `<s>` seconds; then every thread, waiting ones too (those
+//! long in a wait every 250 rounds), for `MACBOX_PROFILE_FOR` (15) seconds,
+//! 16 return addresses deep unless `MACBOX_PROFILE_DEPTH` says otherwise.
+//! The report then ends with each thread's distinct stacks of the stall,
+//! and each thread's commonest one goes to the log (`profile stall:`).
+//! Off unless `MACBOX_PROFILE` names a file:
 //! then nothing here runs, and nothing else changes.
 //!
 //! Under Wine on Rosetta a suspension that meets a thread's exception (a
@@ -79,11 +99,21 @@ pub(crate) struct Config {
     pub(crate) stack: usize,
     /// A waiting thread is looked at every this many rounds.
     pub(crate) idle_every: u32,
+    /// A thread that has waited for long is looked at every this many
+    /// rounds; 0: never again.
+    pub(crate) asleep_every: u32,
+    /// A look holding a thread longer than this is ended by the guard,
+    /// and the sampler stops; 0: no guard.
+    pub(crate) hold_ms: f64,
     /// A thread that took an exception this recently is not looked at.
     pub(crate) quiet_ms: f64,
     /// Threads expected lost a minute, for each thread that starts
     /// exceptions, that the looks may risk: they are spaced to stay under.
     pub(crate) risk: f64,
+    /// mac: `MACBOX_PROFILE_ON_STALL` (seconds; 0: off): no look until no
+    /// frame was presented for this long, then every thread, waiting ones
+    /// too, for `for_s` (15 s if not set), and their stacks in the report.
+    pub(crate) on_stall_s: f64,
 }
 
 /// The most addresses a sample keeps.
@@ -102,25 +132,37 @@ impl Config {
                 .filter(|v| v.is_finite())
                 .map_or(default, |v| v.clamp(low, high))
         };
+        let on_stall_s = number("MACBOX_PROFILE_ON_STALL", 0.0, 0.0, 600.0);
+        let stall = on_stall_s > 0.0;
         Some(Config {
             file,
             period_ms: number("MACBOX_PROFILE_MS", 1.0, 0.1, 1000.0),
             after_s: number("MACBOX_PROFILE_AFTER", 0.0, 0.0, 1e6),
-            for_s: number("MACBOX_PROFILE_FOR", 0.0, 0.0, 1e6),
+            for_s: number("MACBOX_PROFILE_FOR", if stall { 15.0 } else { 0.0 }, 0.0, 1e6),
             write_s: number("MACBOX_PROFILE_WRITE", 10.0, 1.0, 3600.0),
             threads: Filter::parse(&get("MACBOX_PROFILE_THREADS").unwrap_or_default()),
-            depth: number("MACBOX_PROFILE_DEPTH", 8.0, 1.0, MAX_DEPTH as f64) as usize,
+            depth: number("MACBOX_PROFILE_DEPTH", if stall { 16.0 } else { 8.0 }, 1.0, MAX_DEPTH as f64) as usize,
             stack: number("MACBOX_PROFILE_STACK_KB", 16.0, 0.0, 256.0) as usize * 1024,
             idle_every: number("MACBOX_PROFILE_IDLE", 16.0, 1.0, 1000.0) as u32,
+            asleep_every: number("MACBOX_PROFILE_ASLEEP", 1000.0, 0.0, 1e6) as u32,
+            hold_ms: number("MACBOX_PROFILE_HOLD_MS", 100.0, 0.0, 60_000.0),
             quiet_ms: number("MACBOX_PROFILE_QUIET_MS", 20.0, 0.0, 10_000.0),
             risk: number("MACBOX_PROFILE_RISK", 0.02, 0.0, 100.0),
+            on_stall_s,
         })
     }
 
     /// The line the launcher prints.
     pub(crate) fn describe(&self) -> String {
+        if self.on_stall_s > 0.0 {
+            return format!(
+                "armed (MACBOX_PROFILE_ON_STALL): once no frame was presented for {} s, every thread (waiting ones too) every {} ms for {} s, \
+                 with each thread's stacks, report to {}",
+                self.on_stall_s, self.period_ms, self.for_s, self.file
+            );
+        }
         format!(
-            "on: every {} ms, {} from {} s{}, threads {}, none within {} ms of an exception, report every {} s to {}",
+            "on: every {} ms, {} from {} s{}{}, threads {}, none within {} ms of an exception nor under a debugger{}, report every {} s to {}",
             self.period_ms,
             if self.for_s > 0.0 {
                 format!("for {} s", self.for_s)
@@ -133,12 +175,21 @@ impl Config {
             } else {
                 String::new()
             },
+            match self.asleep_every {
+                0 => " (threads long in a wait not again)".to_string(),
+                n => format!(" (threads long in a wait every {n} rounds)"),
+            },
             if self.threads.is_all() {
                 "all".to_string()
             } else {
                 self.threads.text.clone()
             },
             self.quiet_ms,
+            if self.hold_ms > 0.0 {
+                format!(", a look held over {} ms is let go and ends the profile", self.hold_ms)
+            } else {
+                String::new()
+            },
             self.write_s,
             self.file
         )
@@ -325,6 +376,23 @@ mod tests {
     }
 
     #[test]
+    fn on_stall_waits_for_a_stall_and_defaults_to_15_s_of_16_deep_stacks() {
+        let c = config(&[("MACBOX_PROFILE", "p.txt"), ("MACBOX_PROFILE_ON_STALL", "5")]).unwrap();
+        assert_eq!((c.on_stall_s, c.for_s, c.depth), (5.0, 15.0, 16));
+        assert!(c.describe().starts_with("armed (MACBOX_PROFILE_ON_STALL)"), "{}", c.describe());
+        let c = config(&[
+            ("MACBOX_PROFILE", "p.txt"),
+            ("MACBOX_PROFILE_ON_STALL", "5"),
+            ("MACBOX_PROFILE_FOR", "30"),
+            ("MACBOX_PROFILE_DEPTH", "12"),
+        ])
+        .unwrap();
+        assert_eq!((c.for_s, c.depth), (30.0, 12));
+        let c = config(&[("MACBOX_PROFILE", "p.txt"), ("MACBOX_PROFILE_ON_STALL", "0")]).unwrap();
+        assert_eq!((c.on_stall_s, c.for_s, c.depth), (0.0, 0.0, 8));
+    }
+
+    #[test]
     fn off_unless_a_file_is_named() {
         assert_eq!(config(&[]), None);
         assert_eq!(config(&[("MACBOX_PROFILE", "")]), None);
@@ -342,9 +410,18 @@ mod tests {
                 depth: 8,
                 stack: 16 * 1024,
                 idle_every: 16,
+                asleep_every: 1000,
+                hold_ms: 100.0,
                 quiet_ms: 20.0,
                 risk: 0.02,
+                on_stall_s: 0.0,
             }
+        );
+        assert!(
+            c.describe().contains("threads long in a wait every 1000 rounds")
+                && c.describe().contains("nor under a debugger, a look held over 100 ms is let go"),
+            "{}",
+            c.describe()
         );
         assert!(
             c.describe().contains("every 1 ms, until the end from 0 s"),
@@ -364,8 +441,16 @@ mod tests {
             ("MACBOX_PROFILE_DEPTH", "500"),
             ("MACBOX_PROFILE_STACK_KB", "4"),
             ("MACBOX_PROFILE_IDLE", "x"),
+            ("MACBOX_PROFILE_ASLEEP", "0"),
+            ("MACBOX_PROFILE_HOLD_MS", "0"),
         ])
         .unwrap();
+        assert_eq!((c.asleep_every, c.hold_ms), (0, 0.0));
+        assert!(
+            c.describe().contains("threads long in a wait not again") && !c.describe().contains("held over"),
+            "{}",
+            c.describe()
+        );
         assert_eq!(c.period_ms, 0.5);
         assert_eq!((c.after_s, c.for_s), (110.0, 60.0));
         assert_eq!(c.write_s, 1.0);

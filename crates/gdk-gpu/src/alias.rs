@@ -852,6 +852,190 @@ pub struct MetalPhysicalHeap {
     gpu: u64,
     address: usize,
     len: usize,
+    /// Where the section starts in `handle` (0 unless pooled).
+    base: usize,
+    /// The pool the section is carved from (`MACBOX_METAL_SECTION_POOL_MB`).
+    pool: Option<std::sync::Arc<SectionPool>>,
+}
+
+/// mac: `MACBOX_METAL_SECTION_POOL_MB=<MiB>` (a power of two from 64 to
+/// 4096; default off). The title's physical-page sections of up to half
+/// that are carved, 64 KiB aligned, from shared Metal buffers of that size
+/// instead of each being a Metal buffer of its own (in the bridge's buffer
+/// heaps, or alone past 32 MiB). Mapped views of sections side by side in a
+/// pool are then side by side in one buffer: a title buffer that crosses
+/// sections is read through the pool at its own GPU addresses (a virtual
+/// span, `crate::metal::memory`), not through a second, no-copy GPU mapping
+/// of the same pages made for it. Fewer, larger allocations and fewer GPU
+/// mappings; the bytes are the same: exact. Freed ranges are given again
+/// (zeroed) once the GPU work submitted before their release has run; a
+/// pool goes when its last section does. Off with `MACBOX_TARGETS_IN_TITLE`.
+fn section_pool_bytes() -> Option<usize> {
+    static BYTES: OnceLock<Option<usize>> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let bytes = section_pool_for(std::env::var("MACBOX_METAL_SECTION_POOL_MB").ok().as_deref())
+            .filter(|_| !crate::metal::texture::targets_in_title());
+        if let Some(b) = bytes {
+            tracing::info!(mib = b >> 20, "MACBOX_METAL_SECTION_POOL_MB: physical-page sections are carved from shared {} MiB buffers", b >> 20);
+        }
+        bytes
+    })
+}
+
+/// [`section_pool_bytes`] for a value of `MACBOX_METAL_SECTION_POOL_MB`.
+fn section_pool_for(value: Option<&str>) -> Option<usize> {
+    let mb = value?.trim().parse::<usize>().ok()?;
+    ((64..=4096).contains(&mb) && mb.is_power_of_two()).then_some(mb << 20)
+}
+
+/// One shared buffer sections are carved from.
+struct SectionPool {
+    handle: crate::metal::Handle,
+    gpu: u64,
+    cpu: usize,
+    len: usize,
+    ranges: Mutex<PoolRanges>,
+}
+
+/// A pool's ranges: the untouched rest from `bump`, ranges free to give
+/// again, and ranges released while GPU work submitted before may still
+/// read them (by the queue token covering that work).
+#[derive(Default)]
+struct PoolRanges {
+    bump: usize,
+    free: Vec<(usize, usize)>,
+    waiting: Vec<(u64, usize, usize)>,
+    live: usize,
+}
+
+impl PoolRanges {
+    /// `len` bytes (a multiple of 64 KiB): `(start, reused)`.
+    fn take(&mut self, len: usize, cap: usize, finished: impl Fn(u64) -> bool) -> Option<(usize, bool)> {
+        let mut i = 0;
+        while i < self.waiting.len() {
+            if finished(self.waiting[i].0) {
+                let (_, at, n) = self.waiting.swap_remove(i);
+                self.give_back(at, n);
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(k) = self.free.iter().position(|&(_, n)| n >= len) {
+            let (at, n) = self.free[k];
+            if n == len {
+                self.free.remove(k);
+            } else {
+                self.free[k] = (at + len, n - len);
+            }
+            self.live += 1;
+            return Some((at, true));
+        }
+        if self.bump + len <= cap {
+            let at = self.bump;
+            self.bump += len;
+            self.live += 1;
+            return Some((at, false));
+        }
+        None
+    }
+
+    /// A free range, merged with its neighbours (and the untouched rest).
+    fn give_back(&mut self, at: usize, len: usize) {
+        let k = self.free.partition_point(|&(a, _)| a < at);
+        self.free.insert(k, (at, len));
+        if k + 1 < self.free.len() && self.free[k].0 + self.free[k].1 == self.free[k + 1].0 {
+            self.free[k].1 += self.free[k + 1].1;
+            self.free.remove(k + 1);
+        }
+        if k > 0 && self.free[k - 1].0 + self.free[k - 1].1 == self.free[k].0 {
+            self.free[k - 1].1 += self.free[k].1;
+            self.free.remove(k);
+        }
+        if let Some(&(a, n)) = self.free.last()
+            && a + n == self.bump
+        {
+            self.bump = a;
+            self.free.pop();
+        }
+    }
+}
+
+impl Drop for SectionPool {
+    fn drop(&mut self) {
+        crate::metal::memory::bury(self.handle);
+    }
+}
+
+/// Live pools, oldest first.
+static POOLS: Mutex<Vec<std::sync::Arc<SectionPool>>> = Mutex::new(Vec::new());
+
+/// Sections made: `[pooled, alone]` counts and bytes, and by size
+/// (up to 1, 16, 256 MiB, more).
+static SECTIONS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SECTION_SIZES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn note_section(len: usize, pooled: bool) {
+    let k = usize::from(!pooled);
+    SECTIONS[k].fetch_add(1, Ordering::Relaxed);
+    SECTIONS[2 + k].fetch_add(len as u64, Ordering::Relaxed);
+    let bucket = match len {
+        n if n <= 1 << 20 => 0,
+        n if n <= 16 << 20 => 1,
+        n if n <= 256 << 20 => 2,
+        _ => 3,
+    };
+    SECTION_SIZES[bucket].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The memory breakdown's `sections=` (`MACBOX_METAL_STATS`): physical-page
+/// sections made since the start (pooled, alone), by size, and the pools.
+pub(crate) fn section_text() -> String {
+    let c = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    let pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+    let (n, bytes) = (pools.len(), pools.iter().map(|p| p.len).sum::<usize>());
+    drop(pools);
+    format!(
+        "sections=(pooled={}/{}M alone={}/{}M le1M={} le16M={} le256M={} more={} pools={n}/{}M)",
+        c(&SECTIONS[0]),
+        c(&SECTIONS[2]) >> 20,
+        c(&SECTIONS[1]),
+        c(&SECTIONS[3]) >> 20,
+        c(&SECTION_SIZES[0]),
+        c(&SECTION_SIZES[1]),
+        c(&SECTION_SIZES[2]),
+        c(&SECTION_SIZES[3]),
+        bytes >> 20
+    )
+}
+
+/// A section of `len` bytes from a pool (`MACBOX_METAL_SECTION_POOL_MB`),
+/// zeroed: `(pool, start)`.
+fn pooled_section(len: usize) -> Option<(std::sync::Arc<SectionPool>, usize)> {
+    let cap = section_pool_bytes()?;
+    if len > cap / 2 {
+        return None;
+    }
+    let finished = crate::metal::queue::token_finished;
+    let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+    for pool in pools.iter() {
+        let got = pool.ranges.lock().unwrap_or_else(|e| e.into_inner()).take(len, pool.len, finished);
+        if let Some((at, reused)) = got {
+            if reused {
+                // SAFETY: inside the pool's live, CPU-visible buffer; the
+                // range is no section's, and the GPU work that could read
+                // it as one has run.
+                unsafe { std::ptr::write_bytes((pool.cpu + at) as *mut u8, 0, len) };
+            }
+            return Some((pool.clone(), at));
+        }
+    }
+    let m = crate::metal::metal()?;
+    let b = m.new_buffer(cap)?;
+    let pool = std::sync::Arc::new(SectionPool { handle: b.handle, gpu: b.gpu, cpu: b.cpu, len: cap, ranges: Mutex::new(PoolRanges::default()) });
+    let (at, _) = pool.ranges.lock().unwrap_or_else(|e| e.into_inner()).take(len, cap, finished)?;
+    tracing::debug!(mib = cap >> 20, pools = pools.len() + 1, "metal: a physical-section pool");
+    pools.push(pool.clone());
+    Some((pool, at))
 }
 
 impl MetalPhysicalHeap {
@@ -861,12 +1045,43 @@ impl MetalPhysicalHeap {
         if len == 0 || !len.is_multiple_of(PAGE) {
             return None;
         }
-        let buf = crate::metal::metal()?.new_buffer(len)?;
+        if let Some((pool, base)) = pooled_section(len) {
+            note_section(len, true);
+            return Some(Self {
+                handle: pool.handle,
+                gpu: pool.gpu + base as u64,
+                address: pool.cpu + base,
+                len,
+                base,
+                pool: Some(pool),
+            });
+        }
+        let m = crate::metal::metal()?;
+        // mac: with `MACBOX_TARGETS_IN_TITLE`, in a placement heap, so that
+        // render targets can be made over the section's own memory.
+        let buf = if crate::metal::texture::targets_in_title() {
+            match m.new_placement_buffer(len) {
+                Some(b) => {
+                    tracing::info!(mb = len >> 20, "metal: physical section in a placement heap");
+                    crate::metal::texture::section_made(b.handle);
+                    b
+                }
+                None => {
+                    tracing::warn!(mb = len >> 20, "metal: no placement heap for a physical section");
+                    m.new_buffer(len)?
+                }
+            }
+        } else {
+            m.new_buffer(len)?
+        };
+        note_section(len, false);
         Some(Self {
             handle: buf.handle,
             gpu: buf.gpu,
             address: buf.cpu,
             len,
+            base: 0,
+            pool: None,
         })
     }
 
@@ -878,7 +1093,7 @@ impl MetalPhysicalHeap {
     /// The backing `(handle, byte_offset, gpu_address)` for a mapped slice at
     /// `offset` bytes into this section.
     pub fn slice(&self, offset: usize) -> (crate::metal::Handle, usize, u64) {
-        (self.handle, offset, self.gpu + offset as u64)
+        (self.handle, self.base + offset, self.gpu + offset as u64)
     }
 
     /// Replaces a Windows file view with the corresponding Metal buffer pages.
@@ -923,6 +1138,24 @@ pub unsafe fn metal_detach_view(at: usize, len: usize) -> bool {
 
 impl Drop for MetalPhysicalHeap {
     fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            // The range is given again once the work submitted so far has
+            // run; the pool goes (buried) with its last section.
+            let token = crate::metal::queue::pending_token();
+            let last = {
+                let mut r = pool.ranges.lock().unwrap_or_else(|e| e.into_inner());
+                r.waiting.push((token, self.base, self.len));
+                r.live -= 1;
+                r.live == 0
+            };
+            if last {
+                POOLS.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| {
+                    !std::sync::Arc::ptr_eq(p, &pool) || p.ranges.lock().unwrap_or_else(|e| e.into_inner()).live != 0
+                });
+            }
+            return;
+        }
+        crate::metal::texture::section_gone(self.handle);
         crate::metal::memory::bury(self.handle);
     }
 }
@@ -1107,6 +1340,49 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    #[test]
+    fn section_pools_are_off_unless_sized() {
+        assert_eq!(section_pool_for(None), None);
+        assert_eq!(section_pool_for(Some("0")), None);
+        assert_eq!(section_pool_for(Some("32")), None, "below 64");
+        assert_eq!(section_pool_for(Some("100")), None, "not a power of two");
+        assert_eq!(section_pool_for(Some("8192")), None, "past 4096");
+        assert_eq!(section_pool_for(Some(" 256 ")), Some(256 << 20));
+    }
+
+    #[test]
+    fn a_pool_gives_ranges_again_only_once_their_work_has_run() {
+        const K: usize = 64 << 10;
+        let mut r = PoolRanges::default();
+        let never = |_: u64| false;
+        assert_eq!(r.take(2 * K, 8 * K, never), Some((0, false)));
+        assert_eq!(r.take(4 * K, 8 * K, never), Some((2 * K, false)));
+        assert_eq!(r.take(4 * K, 8 * K, never), None, "full");
+        r.waiting.push((7, 0, 2 * K));
+        r.live -= 1;
+        assert_eq!(r.take(2 * K, 8 * K, never), Some((6 * K, false)), "the released range waits for token 7");
+        r.live -= 1;
+        r.waiting.push((9, 6 * K, 2 * K));
+        let upto8 = |t: u64| t <= 8;
+        assert_eq!(r.take(K, 8 * K, upto8), Some((0, true)), "token 7 has run: given again, to be zeroed");
+        assert_eq!(r.free, vec![(K, K)]);
+        assert_eq!(r.waiting.len(), 1, "token 9 has not");
+    }
+
+    #[test]
+    fn freed_pool_ranges_merge_and_shrink_the_untouched_rest() {
+        const K: usize = 64 << 10;
+        let mut r = PoolRanges { bump: 6 * K, ..Default::default() };
+        r.give_back(0, K);
+        r.give_back(2 * K, K);
+        r.give_back(K, K);
+        assert_eq!(r.free, vec![(0, 3 * K)], "merged with both neighbours");
+        r.give_back(4 * K, 2 * K);
+        assert_eq!((r.free.clone(), r.bump), (vec![(0, 3 * K)], 4 * K), "the last range joins the rest");
+        r.give_back(3 * K, K);
+        assert_eq!((r.free.clone(), r.bump), (vec![], 0));
+    }
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, RemoveVectoredExceptionHandler, EXCEPTION_POINTERS,

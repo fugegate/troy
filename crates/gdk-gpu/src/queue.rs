@@ -400,7 +400,7 @@ fn read_value(address: u64, bytes: u8) -> Option<u64> {
 /// A queue's type, for logs (0 graphics, 2 compute, 3 copy). Titles do not
 /// release queues that hold work.
 #[cfg(windows)]
-fn kind(queue: usize) -> u32 {
+pub(crate) fn kind(queue: usize) -> u32 {
     self::queue(queue as This).kind
 }
 
@@ -598,11 +598,12 @@ extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
+    crate::gpu_time::note(crate::gpu_time::Use::Frequency);
     // SAFETY: checked non-null.
     unsafe { out.write(TIMESTAMP_FREQUENCY) };
     S_OK
 }
-const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
+const TIMESTAMP_FREQUENCY: u64 = crate::gpu_time::FREQUENCY;
 
 /// What a list's bottom-of-pipe write stores when the list has run.
 #[derive(Debug, Clone, Copy)]
@@ -613,6 +614,10 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    /// The GPU clock the Metal library sampled into this word
+    /// (`MACBOX_GPU_TIMESTAMPS=gpu`, [`crate::gpu_time::slot_ticks`]).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Slot(&'static AtomicU64),
 }
 
 impl Written {
@@ -620,11 +625,8 @@ impl Written {
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         let value = match self {
             Written::Value(v) => v,
-            Written::GpuTimestamp => {
-                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-                let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
-                (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64
-            }
+            Written::GpuTimestamp => crate::gpu_time::now_ticks(),
+            Written::Slot(slot) => crate::gpu_time::slot_ticks(slot),
             Written::SystemTimestamp => system_timestamp(),
         };
         // SAFETY: the title names writable GPU memory (unified with ours).
@@ -849,6 +851,10 @@ extern "system" fn present(
         frame,
         if crate::metal::on() { crate::list::title_draws() } else { crate::draw::drawn() },
     );
+    // mac: `MACBOX_METAL_DUMP_PROGRAM` (`crate::metal_dump`): writes the
+    // dumps the GPU has finished; nothing when the switch is off.
+    #[cfg(windows)]
+    crate::metal_dump::presented(frame);
     // mac: `MACBOX_RENDER_SIZE_LOG=1` (`crate::render_size`): its 5 s line.
     crate::render_size::presented(frame);
     // mac: `MACBOX_AB` (`crate::ab`): the frame's lines name the side its

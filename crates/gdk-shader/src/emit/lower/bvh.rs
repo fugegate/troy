@@ -101,7 +101,7 @@ impl Lower<'_> {
         let mut regs = Vec::new();
         for a in addr {
             if let Operand::Vector { reg, dwords } = *a {
-                regs.extend((0..dwords).map(|k| reg + k));
+                regs.extend((0..dwords).map(|k| reg + u16::from(k)));
             }
         }
         let word = |l: &mut Self, k: usize| -> Result<V, Why> {
@@ -144,7 +144,7 @@ impl Lower<'_> {
             for (k, miss) in TRIANGLE_MISS.into_iter().enumerate() {
                 let m = self.s.m.i32(miss);
                 let x = self.s.m.select(c, is_tri, m, none);
-                self.write(inst, Reg::V(out + k as u8), x, guard);
+                self.write(inst, Reg::V(out + k as u16), x, guard);
             }
             return Ok(());
         }
@@ -214,7 +214,7 @@ impl Lower<'_> {
         let zero = self.s.m.i32(0);
         let r = self.end_guarded(at, &r.map(|x| (x, zero)));
         for (k, &x) in r.iter().enumerate() {
-            self.write(inst, Reg::V(out + k as u8), x, guard);
+            self.write(inst, Reg::V(out + k as u16), x, guard);
         }
         Ok(())
     }
@@ -240,8 +240,6 @@ impl Lower<'_> {
         let pairs: Vec<(V, V)> = tail.iter().map(|&t| (t, zero)).collect();
         let tail = self.end_guarded(at, &pairs);
         let w: Vec<V> = w.into_iter().chain(tail).collect();
-        let boxes = self.bvh_box(&w, ty, ray);
-        let tri = self.bvh_triangle(&w, ty, ray);
         let c = self.cur;
         let four = self.s.m.i32(4);
         let six = self.s.m.i32(6);
@@ -249,10 +247,16 @@ impl Lower<'_> {
         let t6 = self.s.m.bin(c, Bin::And, ty, six);
         let is_box = self.s.m.cmp(c, pred::EQ, t6, four);
         let none = self.s.m.i32(INVALID);
-        Ok(std::array::from_fn(|k| {
-            let x = self.s.m.select(c, is_box, boxes[k], none);
-            self.s.m.select(c, is_tri, tri[k], x)
-        }))
+        // Each test only where a lane's node is of its kind: a wave whose
+        // nodes are all boxes (most steps of a walk) skips the triangle's.
+        let at = self.begin_guarded(Some(is_box));
+        let boxes = self.bvh_box(&w, ty, ray);
+        let boxes = self.end_guarded(at, &boxes.map(|x| (x, none)));
+        let at = self.begin_guarded(Some(is_tri));
+        let tri = self.bvh_triangle(&w, ty, ray);
+        let tri = self.end_guarded(at, &tri.map(|x| (x, none)));
+        let c = self.cur;
+        Ok(std::array::from_fn(|k| self.s.m.select(c, is_tri, tri[k], boxes[k])))
     }
 
     /// `n` dwords of the node from dword `from`, and in title memory the

@@ -30,6 +30,27 @@ pub(crate) struct Desc {
 struct Heap {
     object: Object,
     desc: Desc,
+    /// Timestamp heaps (`MACBOX_GPU_TIMESTAMPS`): one host-clock word per
+    /// query, written by the Metal library once the GPU has passed the
+    /// query's `EndQuery` and copied out by `ResolveQueryData`. Leaked: a
+    /// write still in flight may name it after the heap is released (a few
+    /// heaps of a few KiB in a run).
+    slots: Option<&'static [std::sync::atomic::AtomicU64]>,
+}
+
+/// D3D12 timestamp heap types: timestamps and copy-queue timestamps.
+const TIMESTAMP_HEAPS: [u32; 2] = [1, 5];
+
+/// The word query `index` of timestamp heap `heap` is timed into; `None`
+/// for other heaps, an index past the heap or a null heap.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn timestamp_slot(heap: This, index: u32) -> Option<&'static std::sync::atomic::AtomicU64> {
+    if heap.is_null() {
+        return None;
+    }
+    // SAFETY: the title names a heap made by `create`.
+    let heap = unsafe { &*heap.cast::<Heap>() };
+    heap.slots?.get(index as usize)
 }
 
 /// Device method.
@@ -44,9 +65,15 @@ pub(crate) extern "system" fn create(
         return E_INVALIDARG;
     };
     tracing::debug!(?desc, "query heap");
+    let slots = (TIMESTAMP_HEAPS.contains(&desc.kind) && crate::gpu_time::real()).then(|| {
+        let words: Vec<std::sync::atomic::AtomicU64> =
+            (0..desc.count.min(1 << 20)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+        &*Box::leak(words.into_boxed_slice())
+    });
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
+        slots,
     });
     object::hand_out(QUERY_HEAP, heap, iid, &HEAP_IIDS, out)
 }

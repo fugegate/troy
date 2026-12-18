@@ -1912,6 +1912,12 @@ fn the_null_pair_is_read_once_in_the_entry_block() {
 /// its own.
 #[test]
 fn a_box32_nodes_tail_reuses_its_heads_lookup() {
+    // (Counts the walks' loads: the page memo's form has its own test.)
+    if super::page_memo::env_on()
+        || crate::emit::shader::clean_in_tests() & crate::emit::clean::PAGE_MEMO != 0
+    {
+        return;
+    }
     // The descriptor in s[12:15], based at the pointer.
     let mut w = vec![
         0x908C_8800, // s_lshr_b64 s[12:13], s[0:1], 8
@@ -2296,5 +2302,402 @@ fn wave64_halves_hoist_exec_ballots_out_of_divergent_branches() {
             "{name}: waveActiveBallot must be hoisted to entry block 0, got {:?}",
             lowered.wave_ballot_blocks
         );
+    }
+}
+
+// ---- Mac: the lowering's part of the clean-up bits, and the passes on
+// ---- title memory (`bitcode::opt::more`) ----
+
+use crate::emit::bitcode::opt::check;
+use crate::emit::clean;
+use crate::emit::shader::{CleanScope, clean_in_tests};
+
+/// [`lower_memory`]'s program around `body` without its demand that the
+/// program reads title memory, lowered with `mac` and the clean-up bits
+/// `passes`: the translation and the checks' report on its module.
+fn lower_clean(body: &[u32], mac: super::Mac, passes: u32) -> (Lowered, check::Report) {
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xFA00_0000,
+    ];
+    words.extend_from_slice(body);
+    words.push(S_ENDPGM);
+    let constants = RootParam {
+        sgprs: 4,
+        ..root(RootType::Constants, 0, 0)
+    };
+    let buffer = UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    let _scope = CleanScope::new(passes);
+    check::arm(true);
+    let l = lower_mac(&words, vec![constants, root(RootType::Table, 4, 1)], vec![buffer], false, mac).expect("lower");
+    let report = check::take(&l.dxil).expect("the passes ran on the module written");
+    check::arm(false);
+    assert_eq!(report.differs, None, "the passes changed what the program does");
+    assert_eq!((report.ssa_before.as_deref(), report.ssa_after.as_deref()), (None, None));
+    (l, report)
+}
+
+/// `buffer_store_dword v<v>, off, s[8:11], 0 offset:<at>`.
+const fn store(v: u32, at: u32) -> [u32; 2] {
+    [0xE070_0000 | at, 0x8002_0000 | v << 8]
+}
+
+/// SOP2 `op sdst, src0, src1`.
+const fn sop2(op: u32, sdst: u32, src0: u32, src1: u32) -> u32 {
+    0x8000_0000 | op << 23 | sdst << 16 | src1 << 8 | src0
+}
+
+/// `s_lshl<n>_add_u32` sets SCC to the carry of the whole sum, the bits
+/// shifted out of its first operand included (RDNA2 ISA), not to "the
+/// result is not zero": the program stores both operands, the result and
+/// `SCC ? 1 : 0`, run on made-up operands.
+#[test]
+fn a_shifted_sum_sets_scc_to_its_carry() {
+    for n in 1..=4u32 {
+        let mut w = vec![
+            sop2(0x2D + n, 6, 0, 1),  // s_lshl<n>_add_u32 s6, s0, s1
+            sop2(0x0A, 7, 129, 128), // s_cselect_b32 s7, 1, 0
+        ];
+        // v0..v3: s0, s1, s6, s7.
+        w.extend([0u32, 1, 6, 7].iter().enumerate().map(|(v, s)| 0x7E00_0200 | (v as u32) << 17 | s));
+        for v in 0..4 {
+            w.extend(store(v, 4 * v));
+        }
+        let text: Vec<String> = crate::gfx10::decode(&w.iter().chain(&[S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())
+            .expect("decodes")
+            .iter()
+            .take(2)
+            .map(|i| i.text(true))
+            .collect();
+        assert_eq!(text, [format!("s_lshl{n}_add_u32 s6, s0, s1"), "s_cselect_b32 s7, 1, 0".to_owned()]);
+        check::arm_runs(200);
+        let (_, report) = lower_clean(&w, Default::default(), clean::DEAD);
+        check::arm_runs(0);
+        let (mut carries, mut zeros) = (0, 0);
+        for run in &report.runs {
+            let stored: Vec<u32> =
+                run.iter().filter(|e| e.0.starts_with("dx.op.rawBufferStore")).map(|e| e.1[4] as u32).collect();
+            let [a, b, r, scc] = stored[..] else { panic!("four stores: {run:?}") };
+            let sum = (u64::from(a) << n) + u64::from(b);
+            assert_eq!(r, sum as u32, "{a:#x} << {n} + {b:#x}");
+            assert_eq!(scc, u32::from(sum > u64::from(u32::MAX)), "{a:#x} << {n} + {b:#x}");
+            carries += scc;
+            zeros += u32::from(r == 0);
+        }
+        // Both outcomes ran, and none where "not zero" would have been right
+        // by the result being zero.
+        assert!(carries > 20 && carries < 200 && zeros == 0, "{carries} carries, {zeros} zeros");
+    }
+}
+
+/// After the community fork's `MemCache` tests, here the passes' doing
+/// (`TABLES`, `ALGEBRA`, `ALIGN`, `MARKS`): loads of fields of one aligned
+/// record share its page's lookup in the page table (both reads of it and
+/// the heap handle made of them) and its miss mark; without those passes
+/// every load looks its page up.
+#[test]
+fn loads_from_one_page_of_title_memory_share_its_lookup() {
+    // (Counts the walks' loads: the page memo's form has its own test.)
+    if super::page_memo::env_on()
+        || crate::emit::shader::clean_in_tests() & crate::emit::clean::PAGE_MEMO != 0
+    {
+        return;
+    }
+    if clean_in_tests() != 0 {
+        return;
+    }
+    let mut w = vec![
+        0x8706_FF00, 0xFFFF_FFC0, // s_and_b32 s6, s0, -64
+        0xBE87_0301,              // s_mov_b32 s7, s1
+        0x7E04_0206,              // v_mov_b32 v2, s6
+        0x7E06_0207,              // v_mov_b32 v3, s7
+        0x3808_04B0,              // v_or_b32 v4, 48, v2
+        0x7E0A_0207,              // v_mov_b32 v5, s7
+        0x380C_04B4,              // v_or_b32 v6, 52, v2
+        0x7E0E_0207,              // v_mov_b32 v7, s7
+    ];
+    w.extend(global(0x0C, 0, 4, 0x7D, 0)); // global_load_dword v0, v[4:5]
+    w.extend(global(0x0C, 1, 6, 0x7D, 0)); // global_load_dword v1, v[6:7]
+    w.push(0xBF8C_0000); // s_waitcnt
+    w.extend(store(0, 0));
+    w.extend(store(1, 4));
+    // Behind a branch the first loads dominate: three fields past 64.
+    w.extend([
+        0xBF06_8002, // s_cmp_eq_u32 s2, 0
+        0xBF85_000D, // s_cbranch_scc1 -> s_endpgm
+    ]);
+    w.extend(global(0x0C, 4, 2, 0x7D, 64));
+    w.extend(global(0x0C, 5, 2, 0x7D, 76));
+    w.extend(global(0x0C, 6, 2, 0x7D, 108));
+    w.push(0xBF8C_0000);
+    for (k, v) in [4u32, 5, 6].into_iter().enumerate() {
+        w.extend(store(v, 8 + 4 * k as u32));
+    }
+    let old = clean::DEAD | clean::FOLD | clean::REUSE | clean::FACTS | clean::LOADS;
+    let (_, before) = lower_clean(&w, Default::default(), old);
+    // The null pair's view once, then two reads of the table a load; a
+    // handle and a miss mark a load, and the output's handle.
+    assert_eq!(before.table_reads(), 1 + 5 * 2);
+    assert_eq!(before.calls_of("createHandleFromHeap"), 1 + 5);
+    assert_eq!(before.calls_of("atomicBinOp.i32"), 5);
+    let (_, after) = lower_clean(&w, Default::default(), clean::EXACT | clean::FAR);
+    // Two pages: the record's (`| 48`, `| 52`) and that of `+ 64` (`+ 76`
+    // and `+ 108` are `(+ 64) | 12` and `| 44`).
+    assert_eq!(after.table_reads(), 1 + 2 * 2);
+    assert_eq!(after.calls_of("createHandleFromHeap"), 1 + 2);
+    assert_eq!(after.calls_of("atomicBinOp.i32"), 2);
+    // The loads themselves stay, each at its own offset.
+    assert_eq!(after.calls_of("rawBufferLoad.f32") - after.table_reads(), 5);
+    // Without the alignment the sums past 64 are not known to share a page.
+    let (_, unaligned) = lower_clean(&w, Default::default(), (clean::EXACT | clean::FAR) & !clean::ALIGN);
+    assert_eq!(unaligned.table_reads(), 1 + 4 * 2);
+    // Without `FAR` a lookup is reused only near where it was made, so its
+    // values are not kept across the program: no fewer than with it, no
+    // more than without the passes.
+    let (_, near) = lower_clean(&w, Default::default(), clean::EXACT);
+    assert!((after.table_reads()..=before.table_reads()).contains(&near.table_reads()), "{}", near.table_reads());
+    // The default (the exact passes, near reuse): the pages shared as with
+    // every pass.
+    let (_, default) = lower_clean(&w, Default::default(), clean::ALL);
+    assert_eq!((default.table_reads(), default.calls_of("atomicBinOp.i32")), (after.table_reads(), 2));
+}
+
+/// Loads on the two sides of a branch each look their page up: neither
+/// side's lookup is made on every path to the other.
+#[test]
+fn loads_on_the_two_sides_of_a_branch_each_look_their_page_up() {
+    if clean_in_tests() != 0 {
+        return;
+    }
+    let mut w = vec![
+        0x8706_FF00, 0xFFFF_FFC0, // s_and_b32 s6, s0, -64
+        0xBE87_0301,              // s_mov_b32 s7, s1
+        0x7E04_0206,              // v_mov_b32 v2, s6
+        0x7E06_0207,              // v_mov_b32 v3, s7
+        0xBF06_8002,              // s_cmp_eq_u32 s2, 0
+        0xBF85_0006,              // s_cbranch_scc1 -> else
+    ];
+    w.extend(global(0x0C, 4, 2, 0x7D, 0));
+    w.push(0xBF8C_0000);
+    w.extend(store(4, 0));
+    w.push(0xBF82_0005); // s_branch -> s_endpgm
+    w.extend(global(0x0C, 5, 2, 0x7D, 4));
+    w.push(0xBF8C_0000);
+    w.extend(store(5, 4));
+    let (_, report) = lower_clean(&w, Default::default(), clean::EXACT | clean::FAR);
+    assert_eq!(report.table_reads(), 1 + 2 * 2);
+    assert_eq!(report.calls_of("createHandleFromHeap"), 1 + 2);
+    assert_eq!(report.calls_of("atomicBinOp.i32"), 2);
+}
+
+/// `clean::WIDE_MEMORY` (with `Mac::wide_loads`; after the community
+/// fork's d2d0cc5): the dwords of one console load from title memory are
+/// read four a call, a scalar and a global load of four here; without the
+/// bit (which is not on unasked) a dword a call, as before.
+#[test]
+fn title_memory_loads_of_several_dwords_are_read_four_a_call_when_asked() {
+    if clean_in_tests() != 0 {
+        return;
+    }
+    let mut w = vec![
+        0xF408_0300, // s_load_dwordx4 s[12:15], s[0:1], 0
+        0xFA00_0000,
+        0x7E02_0280, // v_mov_b32 v1, 0
+    ];
+    w.extend(global(0x0E, 2, 1, 0, 0)); // global_load_dwordx4 v[2:5], v1, s[0:1]
+    w.push(0xBF8C_0000);
+    for k in 0..4u32 {
+        w.push(0x7E10_020C + k); // v_mov_b32 v8, s<12 + k>
+        w.extend(store(8, 4 * k));
+        w.extend(store(2 + k, 16 + 4 * k));
+    }
+    let wide = super::Mac { wide_loads: true, ..Default::default() };
+    let masks = |l: &Lowered| l.raw_load_args.iter().filter(|a| a.1 == Some(0xF)).count();
+    let (plain, _) = lower_clean(&w, wide, clean::EXACT);
+    let (asked, _) = lower_clean(&w, wide, clean::EXACT | clean::WIDE_MEMORY);
+    let (without_wide_loads, _) = lower_clean(&w, Default::default(), clean::EXACT | clean::WIDE_MEMORY);
+    assert_eq!((masks(&plain), masks(&asked), masks(&without_wide_loads)), (0, 2, 0));
+    assert_eq!(asked.raw_load_args.len() + 6, plain.raw_load_args.len());
+    assert_eq!((clean::EXACT | clean::DEFAULT) & clean::WIDE_MEMORY, 0);
+}
+
+/// A descriptor joined where lanes come by different edges (loaded again
+/// under the lanes a compare picks) has each lane's own heap index: its
+/// handle says so. Joined by a uniform branch it is one for the wave
+/// (`descriptors_joined_by_nested_control_flow_lower_to_one_uniform_handle`).
+#[test]
+fn a_descriptor_joined_per_lane_has_a_non_uniform_handle() {
+    let words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0A02,
+        0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
+        0xBE88_03FF,
+        0x0000_0092, // s_mov_b32 s8, 0x92 (an immediate sampler)
+        0xBE89_0380, // s_mov_b32 s9, 0
+        0xBE8A_0380, // s_mov_b32 s10, 0
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xF40C_0302,
+        0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], 0x0
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+        0xBF88_0002, // s_cbranch_execz -> the join
+        0xF40C_0302,
+        0xFA00_0020, // s_load_dwordx8 s[12:19], s[4:5], 0x20
+        0xBEFE_0306, // the join: s_mov_b32 exec_lo, s6
+        0x7E04_02F0, // v_mov_b32 v2, 0.5
+        0x7E06_02F0, // v_mov_b32 v3, 0.5
+        0x3420_0082, // v_lshlrev_b32 v16, 2, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF09C_0F08,
+        0x0043_0C02, // image_sample_lz v[12:15], v[2:3], s[12:19], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_2D
+        0xE070_1000,
+        0x800A_0C10, // buffer_store_dword v12, v16, s[40:43], 0 offen
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let text: Vec<String> = crate::gfx10::decode(&code).expect("decodes").iter().map(|i| i.text(true)).collect();
+    assert_eq!(text[8..11], ["v_cmp_eq_u32 vcc, 0, v0", "s_and_saveexec_b32 s6, vcc_lo", "s_cbranch_execz label_0040"], "{text:?}");
+    let (_, mut used) = texture_and_uav_tables();
+    used.retain(|u| u.user_data == 0);
+    let layout = vec![root(RootType::Table, 0, 0)];
+    let l = lower_with(&words, layout, used).unwrap();
+    assert_eq!(l.nonuniform_handles, 1);
+}
+
+/// `clean::FENCES` (after the community fork's 76fe144): a barrier or a
+/// wait for stores of the program's fences UAVs only where a UAV write can
+/// come before it and a memory access after it; without the bit each does,
+/// as before.
+#[test]
+fn a_barrier_fences_uavs_only_between_a_write_and_an_access() {
+    if clean_in_tests() != 0 {
+        return;
+    }
+    const WAIT: u32 = 0xBBFD_0000; // s_waitcnt_vscnt null, 0x0000
+    const BARRIER: u32 = 0xBF8A_0000; // s_barrier
+    const MOVE: u32 = 0x7E0A_0300; // v_mov_b32 v5, v0
+    // A wait right before a barrier or the end is left out by `ir`: these
+    // are apart. A wait before any store; a store; a barrier and a wait
+    // with a store before and one after; a barrier and a wait after the
+    // last access.
+    let mut w = vec![WAIT];
+    w.extend(store(0, 0));
+    w.extend([BARRIER, MOVE, WAIT]);
+    w.extend(store(1, 4));
+    w.extend([BARRIER, MOVE, WAIT, MOVE]);
+    let code: Vec<u8> = w.iter().chain(&[S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
+    let text: Vec<String> = crate::gfx10::decode(&code).expect("decodes").iter().map(|i| i.text(true)).collect();
+    assert_eq!([&text[0], &text[2], &text[3]], ["s_waitcnt_vscnt null, 0x0000", "s_barrier", "v_mov_b32 v5, v0"], "{text:?}");
+    let modes = |passes: u32| -> Vec<u64> {
+        let (_, report) = lower_clean(&w, Default::default(), passes);
+        report.calls.iter().filter(|c| c.0 == "dx.op.barrier").filter_map(|c| c.2).collect()
+    };
+    // Sync and shared memory 1 | 8; the UAV fence 2.
+    assert_eq!(modes(clean::DEAD), [2, 11, 2, 11, 2]);
+    assert_eq!(modes(clean::DEAD | clean::FENCES), [11, 2, 9]);
+    assert_eq!((clean::EXACT & clean::FENCES, clean::DEFAULT & clean::FENCES), (clean::FENCES, clean::FENCES));
+}
+
+/// `v_perm_b32` as the ISA has it: byte `i` of the result is byte `S` of
+/// `{src0, src1}` (`src1` the low dword) for selector byte `S` below 8;
+/// 8 to 11 repeat the sign of bytes 1 and 3 of `src1`, then of `src0`; 12
+/// is 0x00, higher 0xFF.
+fn perm(a: u32, b: u32, sel: u32) -> u32 {
+    (0..4).fold(0, |r, i| {
+        let pick = sel >> (8 * i) & 0xFF;
+        let sign = |x: u32, bit: u32| if x >> bit & 1 != 0 { 0xFF } else { 0 };
+        let byte = match pick {
+            0..=3 => b >> (8 * pick) & 0xFF,
+            4..=7 => a >> (8 * (pick - 4)) & 0xFF,
+            8 => sign(b, 15),
+            9 => sign(b, 31),
+            10 => sign(a, 15),
+            11 => sign(a, 31),
+            12 => 0,
+            _ => 0xFF,
+        };
+        r | byte << (8 * i)
+    })
+}
+
+/// `v_perm_b32` picks the same bytes whether its selector is a literal, a
+/// literal moved to a register first (which took the run-time form: some
+/// 150 instructions), or a value known only at run time; a selector of
+/// whole halves takes an instruction a half (after BareMetalVI's #1007).
+#[test]
+fn v_perm_picks_the_same_bytes_however_its_selector_is_held() {
+    if clean_in_tests() != 0 {
+        return;
+    }
+    const V0_V1: [u32; 2] = [0x7E00_0200, 0x7E02_0201]; // v_mov_b32 v0, s0; v_mov_b32 v1, s1
+    let run = |w: &[u32], stores: u32| -> (usize, Vec<Vec<u32>>) {
+        let mut w = w.to_vec();
+        for v in 0..stores {
+            w.extend(store(v, 4 * v));
+        }
+        check::arm_runs(60);
+        let (_, report) = lower_clean(&w, Default::default(), clean::DEAD | clean::FOLD);
+        check::arm_runs(0);
+        let runs = report
+            .runs
+            .iter()
+            .map(|r| r.iter().filter(|e| e.0.starts_with("dx.op.rawBufferStore")).map(|e| e.1[4] as u32).collect())
+            .collect();
+        (report.after.1, runs)
+    };
+    let mut halves = 0;
+    for sel in [
+        0x0100_0504u32, 0x0302_0100, 0x0706_0504, 0x0504_0100, 0x0302_0706, 0x0706_0302, 0x0100_0100,
+        0x0001_0203, 0x0C0D_0B08, 0x0504_0C0A, 0x0405_0100,
+    ] {
+        // v_perm_b32 v2, v0, v1, <literal>
+        let mut literal = V0_V1.to_vec();
+        literal.extend([0xD744_0002, 0x100 | 0x101 << 9 | 255 << 18, sel]);
+        // s_mov_b32 s6, <literal>; v_mov_b32 v3, s6; v_perm_b32 v2, v0, v1, v3
+        let mut held = V0_V1.to_vec();
+        held.extend([0xBE86_03FF, sel, 0x7E06_0206, 0xD744_0002, 0x100 | 0x101 << 9 | 0x103 << 18]);
+        let code: Vec<u8> = held.iter().chain(&[S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
+        let text = crate::gfx10::decode(&code).expect("decodes")[4].text(true);
+        assert_eq!(text, "v_perm_b32 v2, v0, v1, v3");
+        let ((n_literal, literal), (n_held, held)) = (run(&literal, 3), run(&held, 3));
+        assert_eq!(n_held, n_literal, "{sel:#010x}: a selector in a register is picked as the literal is");
+        for r in literal.iter().chain(&held) {
+            let [a, b, got] = r[..] else { panic!("three stores") };
+            assert_eq!(got, perm(a, b, sel), "{sel:#010x} of {a:#010x}, {b:#010x}");
+        }
+        // Whole halves: no more than two instructions and an `or` past
+        // what a whole dword (a move) takes.
+        let (whole, _) = run(&[V0_V1[0], V0_V1[1], 0xD744_0002, 0x100 | 0x101 << 9 | 255 << 18, 0x0302_0100], 3);
+        let is_halves = [0u32, 16].iter().all(|h| {
+            let (p0, p1) = (sel >> h & 0xFF, sel >> (h + 8) & 0xFF);
+            p0 < 8 && p0 % 2 == 0 && p1 == p0 + 1
+        });
+        if is_halves {
+            assert!(n_literal <= whole + 3, "{sel:#010x}: {n_literal} against {whole}");
+            halves += 1;
+        } else {
+            assert!(n_literal > whole + 3, "{sel:#010x}");
+        }
+    }
+    assert_eq!(halves, 7);
+    // A selector known only at run time (s2, its bytes kept below 16).
+    let mut computed = V0_V1.to_vec();
+    computed.extend([0x8706_FF02, 0x0F0F_0F0F, 0x7E06_0206, 0xD744_0002, 0x100 | 0x101 << 9 | 0x103 << 18]);
+    let (n, runs) = run(&computed, 4);
+    assert!(n > 100, "{n}");
+    for r in &runs {
+        let [a, b, got, sel] = r[..] else { panic!("four stores") };
+        assert_eq!(got, perm(a, b, sel), "{sel:#010x} of {a:#010x}, {b:#010x}");
     }
 }

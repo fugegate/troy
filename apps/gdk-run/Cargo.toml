@@ -21,6 +21,10 @@ clap.workspace = true
 walkdir.workspace = true
 tracing.workspace = true
 
+# The heap of the Windows (Wine) build: see `heap` in src/main.rs.
+[target.'cfg(windows)'.dependencies]
+mimalloc.workspace = true
+
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.

@@ -25,6 +25,11 @@ use crate::{HleExport, HleModule};
 // macOS port: input switches of our own (`MACBOX_INPUT_*`), off by default.
 #[path = "gameinput_mac.rs"]
 mod mac;
+// macOS port: mouse look (`MACBOX_MOUSE_LOOK`), off by default.
+#[path = "gameinput_mouse.rs"]
+mod mouse;
+#[cfg(windows)]
+pub(crate) use mouse::message as mouse_message;
 /// A `MACBOX_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
 /// buttons).
@@ -476,9 +481,16 @@ impl Hub {
             let scripted: [KeyState; 0] = [];
             (pads, source.keys(), scripted)
         };
+        // macOS port: the mouse's share of the stand-in pad (`MACBOX_MOUSE_LOOK`).
+        let mouse = {
+            static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+            let now = Instant::now();
+            let dt = lock(&LAST).replace(now).map_or(0.008, |t| (now - t).as_secs_f32());
+            mouse::take(dt)
+        };
         let events = self
             .state()
-            .poll(&self.devices, self.one_pad, pads, keys, &scripted);
+            .poll(&self.devices, self.one_pad, pads, keys, &scripted, mouse);
         self.deliver(events);
     }
 
@@ -525,6 +537,7 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         scripted: &[KeyState],
+        mouse: PadState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
@@ -542,7 +555,7 @@ impl State {
         });
         self.mac.dead_zones(&mut pads);
         if one_pad {
-            return self.poll_one_pad(devices, pads, keys, scripted, now, events);
+            return self.poll_one_pad(devices, pads, keys, scripted, mouse, now, events);
         }
         #[cfg(any(test, feature = "diagnostics"))]
         merge_scripted(&mut pads, scripted);
@@ -554,7 +567,7 @@ impl State {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| {
-            let base = fallback(&keys);
+            let base = mac::merged(fallback(&keys), mouse);
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
                 return merge_pad(base, fallback(scripted));
@@ -576,12 +589,14 @@ impl State {
     /// macOS port: [`State::poll`] with `MACBOX_ONE_PAD` (gameinput_mac.rs):
     /// the host slots stay empty and the keyboard's stand-in, always there,
     /// takes the keys, scripted keys and every host pad.
+    #[allow(clippy::too_many_arguments)] // macOS port: the mouse's share too.
     fn poll_one_pad(
         &mut self,
         devices: &[Device; DEVICES],
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         scripted: &[KeyState],
+        mouse: PadState,
         now: u64,
         mut events: Vec<Event>,
     ) -> Vec<Event> {
@@ -589,7 +604,7 @@ impl State {
             let _ = self.mac.latch(slot, None, now);
             self.update(devices, slot, None, now, &mut events);
         }
-        let base = fallback(&keys);
+        let base = mac::merged(fallback(&keys), mouse);
         #[cfg(any(test, feature = "diagnostics"))]
         let base = if scripted.is_empty() {
             base
@@ -734,6 +749,10 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    mac::first_query(
+        if device.is_null() { "current reading" } else { "current reading of a device" },
+        kind,
+    );
     let hub = hub(this);
     let mut state = hub.state();
     let newest = |i: usize| {
@@ -780,6 +799,7 @@ fn relative(
     out: Out,
     forward: bool,
 ) -> HRESULT {
+    mac::first_query(if forward { "next reading" } else { "previous reading" }, kind);
     if reference.is_null() {
         return fail(out, E_INVALIDARG);
     }
@@ -1176,12 +1196,14 @@ extern "system" fn reading_device(this: *const Reading, out: *mut *const Device)
     }
 }
 extern "system" fn key_count(this: *const Reading) -> u32 {
+    mac::first_query("key count", reading(this).kind());
     match &reading(this).value {
         Value::Keys(keys) => keys.len() as u32,
         Value::Pad(_) => 0,
     }
 }
 extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
+    mac::first_query("key state", reading(this).kind());
     let Value::Keys(keys) = &reading(this).value else {
         return 0;
     };
@@ -1360,7 +1382,11 @@ mod host {
             let pad = convert(&state.Gamepad);
             let packet = state.dwPacketNumber;
             self.watch.pad(slot, Some((pad, packet)), now());
-            self.rearm.pad(slot, Some(Some((pad, packet))), now())
+            // macOS port: at rest while another app is in front
+            // (`MACBOX_PAD_BACKGROUND`).
+            self.rearm
+                .pad(slot, Some(Some((pad, packet))), now())
+                .map(|pad| super::mac::pad_in_background(pad, focused()))
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -1643,6 +1669,52 @@ mod tests {
             Some(Provenance::Hle)
         );
         assert_eq!(r.classify("GameInput.dll", &ImportSymbol::Ordinal(2)), None);
+    }
+
+    /// macOS port: the key caps `MACBOX_KBM_PROMPTS` draws (`crate::prompts`)
+    /// name the keys the stand-in pad really binds: pressing a prompt's key
+    /// alone drives exactly the control the icon pictures.
+    #[test]
+    fn prompt_key_caps_name_the_stand_in_keys() {
+        use crate::prompts::pad::{PadControl as C, fallback_key};
+        let press = |control: C| fallback(&[key(fallback_key(control))]);
+        let buttons = [
+            (C::Menu, MENU),
+            (C::View, VIEW),
+            (C::A, A),
+            (C::B, B),
+            (C::X, X),
+            (C::Y, Y),
+            (C::Up, UP),
+            (C::Down, DOWN),
+            (C::Left, LEFT),
+            (C::Right, RIGHT),
+            (C::LeftShoulder, LEFT_SHOULDER),
+            (C::RightShoulder, RIGHT_SHOULDER),
+            (C::LeftStick, LEFT_STICK),
+            (C::RightStick, RIGHT_STICK),
+        ];
+        assert_eq!(buttons.len(), FALLBACK_BUTTONS.len());
+        for (control, bit) in buttons {
+            assert_eq!(press(control), PadState { buttons: bit, ..PadState::default() }, "{control:?}");
+        }
+        type Axis = fn(&PadState) -> f32;
+        let axes: [(C, Axis, f32); 10] = [
+            (C::LeftTrigger, |p| p.left_trigger, 1.0),
+            (C::RightTrigger, |p| p.right_trigger, 1.0),
+            (C::LeftStickUp, |p| p.left_y, 1.0),
+            (C::LeftStickDown, |p| p.left_y, -1.0),
+            (C::LeftStickLeft, |p| p.left_x, -1.0),
+            (C::LeftStickRight, |p| p.left_x, 1.0),
+            (C::RightStickUp, |p| p.right_y, 1.0),
+            (C::RightStickDown, |p| p.right_y, -1.0),
+            (C::RightStickLeft, |p| p.right_x, -1.0),
+            (C::RightStickRight, |p| p.right_x, 1.0),
+        ];
+        for (control, axis, value) in axes {
+            let pad = press(control);
+            assert_eq!((pad.buttons, axis(&pad)), (0, value), "{control:?}");
+        }
     }
 
     /// `MACBOX_ONE_PAD` (from trustno1 e878a2dd1): a host pad switched on

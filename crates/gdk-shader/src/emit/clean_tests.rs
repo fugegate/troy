@@ -45,22 +45,30 @@ fn a_program_gets_the_clean_up_of_its_scope() {
     let base = clean_in_tests();
     assert_eq!(Shader::new(false).clean, base);
     {
-        let _outer = CleanScope::new(clean::ALL);
-        assert_eq!(Shader::new(true).clean, clean::ALL);
+        // Every bit, as the host passes it when no passes are named: the
+        // default set; a mask that names its passes is taken as it is.
         {
-            let _inner = CleanScope::new(clean::DEAD | 64);
+            let _all = CleanScope::new(clean::ALL);
+            assert_eq!(Shader::new(true).clean, clean::DEFAULT | clean::DEFAULT_FORMS | base);
+            let _named = CleanScope::new(clean::EXACT | clean::GROUP_SKIP);
+            assert_eq!(Shader::new(true).clean, clean::EXACT | clean::GROUP_SKIP | base);
+        }
+        let _outer = CleanScope::new(clean::EXACT);
+        assert_eq!(Shader::new(true).clean, clean::EXACT | base);
+        {
+            let _inner = CleanScope::new(clean::DEAD | 1 << 30);
             assert_eq!(
                 Shader::new(true).clean,
                 clean::DEAD | base,
                 "bits past the passes are dropped"
             );
         }
-        assert_eq!(Shader::new(true).clean, clean::ALL);
+        assert_eq!(Shader::new(true).clean, clean::EXACT | base);
     }
     assert_eq!(Shader::new(false).clean, base);
     // The suite's switch, when it is set.
     if std::env::var("MACBOX_SHADER_CLEAN_TESTS").is_ok_and(|v| v.trim() == "1") {
-        assert_eq!(base, clean::ALL);
+        assert_eq!(base, clean::EXACT);
     }
 }
 

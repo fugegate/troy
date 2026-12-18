@@ -4,3 +4,10 @@ xtask = "run --quiet --package xtask --"
 # macOS cross build for running under Wine (see docs/macos.md).
 [target.x86_64-pc-windows-gnullvm]
 linker = "tools/macos/gnullvm-cc.sh"
+
+# C code in dependencies (libdeflate, the zlib decoder of the streaming reads)
+# is compiled for that target by the clang that links it. A CC or AR already
+# in the environment wins.
+[env]
+CC_x86_64_pc_windows_gnullvm = { value = "tools/macos/gnullvm-cc.sh", relative = true }
+AR_x86_64_pc_windows_gnullvm = { value = "tools/macos/gnullvm-ar.sh", relative = true }
